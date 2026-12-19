@@ -1,8 +1,24 @@
 # 网盘下载助手（DiskDownloader）
 
+> **真正需要安装到浏览器的脚本是 [`DiskDownloader.user.js`](./DiskDownloader.user.js)。** 仓库里的 `tests/`、`package.json`、`package-lock.json` 是开发和测试文件，不需要安装。
+
+## 快速开始
+
+1. 在浏览器中安装 **Tampermonkey**（推荐 Beta 版）或 **Violentmonkey**。
+2. 安装脚本：打开 [`DiskDownloader.user.js`](./DiskDownloader.user.js)，点击 GitHub 页面上的 **Raw**，按脚本管理器提示安装；也可以新建用户脚本后粘贴该文件的全部内容。
+3. 在浏览器中登录 **百度网盘** 或 **夸克网盘**。
+4. 打开分享页（形如 `https://pan.baidu.com/s/...` 或 `https://pan.quark.cn/s/...`），点击右下角的 **“网盘下载助手”**。
+5. 在面板中勾选文件或文件夹，点击 **“解析选中”**，然后用 `Gopeed`、`cURL` 或 `aria2` 下载。
+
+**Gopeed 用法：** 打开 Gopeed → 设置 → 高级 → 通信协议设为 TCP（默认端口 9999），然后回到脚本的“下载器设置”启用并填写 Gopeed API 地址。之后可以单个或批量推送任务。详细步骤见下文“配置 Gopeed（推荐）”。
+
+> 注意：网盘直链通常还会校验 `User-Agent`、`Referer` 和 `Cookie`。本脚本会把这些请求头一起打包进 Gopeed 任务或 cURL/aria2 命令；不建议只复制裸 URL 粘贴到下载器。
+
+---
+
 一个轻量的油猴脚本：在 **百度网盘 / 夸克网盘分享页** 读取文件树，把选中的文件解析成可直接交给下载器的下载任务，无需安装网盘客户端。
 
-它解决的核心问题是：网盘的“直链”通常不是一条孤儿 URL。CDN 还会检查 `User-Agent`、`Referer`、`Cookie`。本脚本会把当前浏览器登录态对应的请求头一起打包进 **Gopeed 任务 / cURL 命令 / aria2c 命令**，尽量做到点一次就能下。
+它的核心思路是：读取当前登录态下的分享目录，按文件换取直链，并把下载所需的请求头一起交给 **Gopeed 任务 / cURL 命令 / aria2c 命令**，尽量做到点一次就能下。
 
 > 只处理你有权访问、且当前账号本身就能下载的文件。不破解提取码，不绕过会员、限速或访问控制。
 
