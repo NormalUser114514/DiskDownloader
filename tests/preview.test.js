@@ -69,6 +69,18 @@ function createPreviewDom({ sample = 'demo.zip', displayName = sample, rangeMode
     bytes
   };
   window.__previewCalls = calls;
+  const originalInstantiate = window.WebAssembly.instantiate;
+  window.WebAssembly.instantiate = async (...args) => {
+    const imports = args[1];
+    if (imports && imports.env && typeof imports.env.emscripten_resize_heap === 'function') {
+      calls.emscriptenResizeHeap = imports.env.emscripten_resize_heap;
+    }
+    const result = await originalInstantiate.apply(window.WebAssembly, args);
+    if (result && result.instance && result.instance.exports && result.instance.exports.memory) {
+      calls.wasmMemory = result.instance.exports.memory;
+    }
+    return result;
+  };
   window.__settings = {};
   window.GM_getValue = (key, fallback) => (key in window.__settings ? window.__settings[key] : fallback);
   window.GM_setValue = (key, value) => {
@@ -344,7 +356,7 @@ test('ZIP preview: auto-resolve, list all entries, text fallback, image/video an
 });
 
 test('RAR preview: lists directories and reads a compressed RAR entry through Range', async (t) => {
-  const { dom, window, errors } = createPreviewDom({ sample: 'stuff.rar', displayName: 'stuff.rar' });
+  const { dom, window, errors, calls } = createPreviewDom({ sample: 'stuff.rar', displayName: 'stuff.rar' });
   t.after(() => dom.window.close());
   const root = shadow(window);
 
@@ -372,6 +384,21 @@ test('RAR preview: lists directories and reads a compressed RAR entry through Ra
   await clickPreviewFile(window, 'stuff/long.txt');
   await waitFor(() => root.querySelector('.dd-preview-text')?.textContent.length === 1601, 'compressed RAR text preview');
   assert.ok(root.querySelector('.dd-preview-text').textContent.startsWith('compress'));
+
+  // 模拟大字典/大文件触发的 WASM 内存增长。修复前，下一次 RAR 解压会因 HEAPU8 指向已 detach 的旧内存而失败。
+  previewRow(window, 'stuff/dog.txt').click();
+  await waitFor(() => root.querySelector('.dd-preview-text')?.textContent === 'german shepard\n', 'stored RAR sibling preview');
+  assert.equal(typeof calls.emscriptenResizeHeap, 'function', 'RAR preview should expose the Emscripten resize hook');
+  const oldMemorySize = calls.wasmMemory.buffer.byteLength;
+  assert.equal(calls.emscriptenResizeHeap(oldMemorySize + 65536), true, 'WASM memory should grow');
+  assert.ok(calls.wasmMemory.buffer.byteLength > oldMemorySize, 'WASM memory buffer should be larger after growth');
+  previewRow(window, 'stuff/long.txt').click();
+  await waitFor(
+    () => root.querySelector('.dd-preview-text')?.textContent.length === 1601,
+    'compressed RAR text preview after WASM memory growth'
+  );
+  assert.ok(root.querySelector('.dd-preview-text').textContent.startsWith('compress'));
+  assert.equal(previewText(window).includes('detached'), false);
 
   root.querySelector('[data-role="preview-close"]').click();
   assert.equal(root.querySelector('[data-role="preview"]').hidden, true);

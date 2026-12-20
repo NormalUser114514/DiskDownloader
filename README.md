@@ -92,7 +92,7 @@
 - **不支持加密压缩包**：包括只加密部分条目的压缩包。遇到时提示“不支持加密压缩包”，不会弹密码框或尝试破解。
 - **不支持分卷压缩包**：例如 `.part1.rar`、`.zip.001`、`.r00`、`.z01`。遇到时直接提示不支持。
 - **不支持的压缩算法会提示**：例如部分 7z 使用 PPMd、BCJ2、Deflate64、bzip2 等预览组件不支持的算法时，会提示该压缩方式不支持。
-- **预览大小上限（v1.1.1）**：ZIP / 7z 内的文本只读取并显示前 1 MB；RAR 内文本/未知格式需要完整解压，文件大小上限 24 MB；图片 40 MB、视频 200 MB、音频 120 MB、PDF 80 MB。超过上限会直接提示，不会尝试载入。
+- **预览大小上限（v1.1.2）**：ZIP / 7z 内的文本只读取并显示前 1 MB；RAR 内文本/未知格式需要完整解压，文件大小上限 24 MB；图片 40 MB、视频 200 MB、音频 120 MB、PDF 80 MB。超过上限会直接提示，不会尝试载入。
 - **依赖下载地址支持 Range**：如果直链不返回 `206 Partial Content` / `Content-Range`，会提示“下载地址不支持分段读取”。百度分享页对部分大文件不下发直链时，同样无法预览。
 - 建议使用最新版 **Chrome、Edge 或 Firefox**。预览组件需要 `WebAssembly`、`DecompressionStream`、`WebCrypto`、`Blob` 等现代浏览器 API；脚本管理器的 `@connect` 权限也需要允许访问本文件的下载 CDN。
 
@@ -217,7 +217,7 @@ curl -L --fail --retry 3 --output '文件名.mp4' --header 'User-Agent: ...' --h
 
 **Q：为什么预览时提示“不支持加密压缩包”或“不支持分卷压缩包”？**
 
-v1.1.1 的压缩包预览只支持未加密的单个 ZIP / RAR / 7z 文件。加密（包括只加密部分条目）和分卷包会直接给出提示，不提供密码框，也不会尝试合并分卷。这是按当前版本的功能边界设计的。
+v1.1.2 的压缩包预览只支持未加密的单个 ZIP / RAR / 7z 文件。加密（包括只加密部分条目）和分卷包会直接给出提示，不提供密码框，也不会尝试合并分卷。这是按当前版本的功能边界设计的。
 
 **Q：为什么预览目录读取比较慢，或者只读取某个文件也花了几秒？**
 
@@ -246,7 +246,7 @@ npm test
 - `tests/ui.test.js`：用 jsdom 跑真实用户脚本的 shadow DOM，模拟夸克 / 百度接口，验证扫描、选择、解析、复制、Gopeed 推送、`gopeed://` 兜底和提取码流程。
 - `tests/preview.test.js`：用模拟的 Range 直链和样本压缩包验证 ZIP / RAR / 7z 在线预览，包括自动解析直链、全量条目、虚拟列表滚动、文本/图片/视频、搜索、加密包、分卷包和 Range 不支持等提示。样本放在 `tests/fixtures/preview/`。
 
-脚本文件本身不依赖构建工具，直接安装 `DiskDownloader.user.js` 即可。压缩包预览所用的 `random-access-archive@0.1.0` 和 `unrarit@0.0.6` 已经内嵌在用户脚本中，运行时不再从第三方 CDN 加载代码；许可证和版权声明见 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)。
+脚本文件本身不依赖构建工具，直接安装 `DiskDownloader.user.js` 即可。压缩包预览所用的 `random-access-archive@0.1.0` 和 `unrarit@0.0.6` 已经内嵌在用户脚本中，运行时不再从第三方 CDN 加载代码；许可证和版权声明见 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)。其中 `unrarit` 带有一个本地修复：WASM 内存增长后改为通过实时 getter 读取当前堆视图，避免解压 RAR 时出现 `detached ArrayBuffer`。
 
 此外，开发过程中使用公开分享对百度 / 夸克的列表接口和夸克文件夹分页做过在线读取验证；登录态直链生成和最终下载需要账号，未在本地环境自动验证。
 

@@ -15,6 +15,8 @@
 
 The UnRAR code is included only to read/decompress RAR archives; it is not used to create RAR archives.
 
+Local patch: in the bundled `unrarit` 0.0.6, the `Module.HEAPU8` assignment is replaced with a live getter so compressed RAR entries remain readable after WASM memory growth. The license terms above are unchanged.
+
 ## random-access-archive 0.1.0 — ISC
 
 The upstream repository did not ship a standalone LICENSE file at the time of bundling; the package declares ISC in its `package.json`.

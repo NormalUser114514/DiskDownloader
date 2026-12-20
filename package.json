@@ -1,6 +1,6 @@
 {
   "name": "disk-downloader",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "private": true,
   "description": "油猴脚本：解析百度/夸克网盘分享页，在线预览 ZIP/RAR/7z，并生成 Gopeed 等下载器的任务。",
   "repository": {
