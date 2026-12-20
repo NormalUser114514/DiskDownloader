@@ -32,13 +32,23 @@ test('parseShareLink supports Baidu short and init links', () => {
     platform: 'baidu',
     id: '1Iw8-LsGbLkd3xxQBzhldUw',
     surl: 'Iw8-LsGbLkd3xxQBzhldUw',
+    shareCode: '1Iw8-LsGbLkd3xxQBzhldUw',
     passcode: '9t6v'
   });
   assert.deepEqual(core.parseShareLink('https://pan.baidu.com/share/init?surl=deOYwJEliy3Kb2IxYjDCOg'), {
     platform: 'baidu',
     id: '1deOYwJEliy3Kb2IxYjDCOg',
     surl: 'deOYwJEliy3Kb2IxYjDCOg',
+    shareCode: '1deOYwJEliy3Kb2IxYjDCOg',
     passcode: ''
+  });
+  // 文件夹分享链接的路径前缀不一定是 1；例如 /s/5xx... 的 shorturl 是去掉首位后的 xx...
+  assert.deepEqual(core.parseShareLink('https://pan.baidu.com/s/5demoShareCode123?pwd=abcd'), {
+    platform: 'baidu',
+    id: '5demoShareCode123',
+    surl: 'demoShareCode123',
+    shareCode: '5demoShareCode123',
+    passcode: 'abcd'
   });
   assert.equal(core.parseShareLink('https://pan.baidu.com/disk/home'), null);
 });
@@ -164,6 +174,12 @@ test('Baidu tplconfig URL carries 1-prefixed surl', () => {
   assert.equal(url.searchParams.get('surl'), '1abc');
   assert.equal(url.searchParams.get('fields'), 'sign,timestamp');
   assert.equal(url.searchParams.get('view_mode'), '1');
+});
+
+test('Baidu tplconfig URL keeps a non-1 shareCode prefix', () => {
+  const url = new URL(core.buildBaiduTplConfigUrl({ surl: 'demoShareCode123', shareCode: '5demoShareCode123' }));
+  assert.equal(url.pathname, '/share/tplconfig');
+  assert.equal(url.searchParams.get('surl'), '5demoShareCode123');
 });
 
 test('parseBaiduDownloadResponse supports list, dlink_list and top-level dlink', () => {

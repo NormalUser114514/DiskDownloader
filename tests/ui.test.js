@@ -7,6 +7,7 @@ const path = require('node:path');
 const { JSDOM, VirtualConsole } = require('jsdom');
 
 const userscript = fs.readFileSync(path.join(__dirname, '..', 'DiskDownloader.user.js'), 'utf8');
+const previewDemoBase64 = fs.readFileSync(path.join(__dirname, 'fixtures', 'preview', 'demo.zip')).toString('base64');
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function createDom(url, stubScript) {
@@ -174,13 +175,15 @@ function quarkStub({ downloadErrorCode = 0 } = {}) {
   `;
 }
 
-function baiduStub() {
+function baiduStub({ withZip = false } = {}) {
   return `
     (() => {
       window.unsafeWindow = window;
       window.__gmCalls = [];
       window.__fetchCalls = [];
       window.__clipboard = '';
+      const withZip = ${withZip ? 'true' : 'false'};
+      const previewZipBytes = withZip ? Uint8Array.from(atob('${withZip ? previewDemoBase64 : ''}'), (ch) => ch.charCodeAt(0)) : new Uint8Array(0);
       window.__settings = {
         gopeedEnabled: true,
         gopeedBase: 'http://127.0.0.1:9999',
@@ -208,6 +211,28 @@ function baiduStub() {
           headers: options.headers,
           data: options.data
         });
+        if (String(options.url).includes('d.pcs.baidu.com/file/mock/')) {
+          const range = /^bytes=(\\d+)-(\\d+)$/.exec(String((options.headers || {}).Range || ''));
+          if (!range) {
+            setTimeout(() => options.onerror && options.onerror(new Error('Range header missing')), 0);
+            return { abort() {} };
+          }
+          const start = Number(range[1]);
+          const end = Math.min(Number(range[2]), previewZipBytes.length - 1);
+          const slice = previewZipBytes.slice(start, end + 1);
+          setTimeout(() => {
+            if (options.onload) {
+              options.onload({
+                status: 206,
+                response: slice.buffer,
+                responseHeaders: 'content-type: application/zip\\r\\ncontent-length: ' + slice.byteLength +
+                  '\\r\\ncontent-range: bytes ' + start + '-' + end + '/' + previewZipBytes.length + '\\r\\naccept-ranges: bytes',
+                finalUrl: options.url
+              });
+            }
+          }, 0);
+          return { abort() {} };
+        }
         let body;
         if (options.url.includes('127.0.0.1:9999/api/v1/tasks')) {
           body = { code: 0, msg: '', data: 'task-id' };
@@ -259,6 +284,11 @@ function baiduStub() {
         ['101', 5000],
         ['201', 2048]
       ]);
+      if (withZip) {
+        baiduRootList.push({ fs_id: '102', server_filename: 'preview.zip', isdir: 0, size: previewZipBytes.length, path: '/资料/测试目录/preview.zip', server_mtime: 1700000004 });
+        fileNames.set('102', 'preview.zip');
+        fileSizes.set('102', previewZipBytes.length);
+      }
 
       window.fetch = async (input, init = {}) => {
         const urlText = String(input);
@@ -271,6 +301,7 @@ function baiduStub() {
         });
         if (parsed.pathname === '/share/list') {
           if (parsed.searchParams.get('root') === '1' || parsed.searchParams.get('shorturl')) {
+            if (parsed.searchParams.get('shorturl') !== 'testSurl') return json({ errno: 140, show_msg: '链接不存在' });
             return json({ errno: 0, uk: 123, share_id: 456, title: '/资料/测试目录', list: baiduRootList });
           }
           if (parsed.searchParams.get('dir') === '/资料/测试目录/子目录') {
@@ -504,6 +535,61 @@ test('Baidu flow: scan folders, resolve files, carry full download headers', asy
   assert.match(payload.req.extra.header.Referer, /\/s\/1testSurl$/);
   assert.equal(payload.req.extra.header['User-Agent'], window.navigator.userAgent);
 
+  assert.deepEqual(jsdomErrors, []);
+});
+
+test('Baidu flow: a ZIP in a non-1-prefixed folder share can be previewed through Range', async (t) => {
+  const { dom, window, jsdomErrors } = createDom('https://pan.baidu.com/s/5testSurl', baiduStub({ withZip: true }));
+  t.after(() => dom.window.close());
+
+  Object.defineProperty(window, 'crypto', { value: globalThis.crypto, configurable: true });
+  window.ReadableStream = globalThis.ReadableStream;
+  window.TransformStream = globalThis.TransformStream;
+  window.DecompressionStream = globalThis.DecompressionStream;
+  if (typeof window.Blob.prototype.stream !== 'function') {
+    window.Blob.prototype.stream = function stream() {
+      const blob = this;
+      return new window.ReadableStream({
+        async start(controller) {
+          const bytes = new window.Uint8Array(await blob.arrayBuffer());
+          for (let offset = 0; offset < bytes.length; offset += 65536) {
+            controller.enqueue(bytes.slice(offset, Math.min(bytes.length, offset + 65536)));
+          }
+          controller.close();
+        }
+      });
+    };
+  }
+  window.URL.createObjectURL = () => 'blob:baidu-preview';
+  window.URL.revokeObjectURL = () => {};
+
+  const root = shadow(window);
+  root.querySelector('.dd-fab').click();
+  await waitFor(() => root.querySelectorAll('.dd-row').length === 5, 'Baidu new-style share rows');
+  assert.match(text(window, '[data-role="share-stats"]'), /4 个文件/);
+  const zipRow = findRow(window, (row) => row.querySelector('.dd-name')?.textContent === 'preview.zip');
+  assert.ok(zipRow, 'ZIP row should be listed');
+  const previewButton = zipRow.querySelector('[data-action="preview"]');
+  assert.ok(previewButton, 'ZIP preview button should be available');
+  previewButton.click();
+
+  await waitFor(() => !root.querySelector('[data-role="preview"]').hidden, 'Baidu preview overlay');
+  await waitFor(() => root.querySelectorAll('.dd-preview-row').length === 9, 'Baidu ZIP entries listed');
+  assert.equal(root.querySelector('[data-role="preview-title"]').textContent, 'preview.zip');
+  assert.equal(root.querySelector('[data-role="preview-format"]').textContent, 'ZIP');
+  assert.ok(
+    window.__fetchCalls.some((call) => call.url.includes('/api/sharedownload') && call.method === 'POST'),
+    'Baidu single-file download link should be resolved for preview'
+  );
+  const rangeCalls = window.__gmCalls.filter((call) => call.url.includes('d.pcs.baidu.com/file/mock/'));
+  assert.ok(rangeCalls.length >= 2, 'Baidu preview should read the ZIP through Range requests');
+  assert.equal(rangeCalls[0].headers.Range, 'bytes=0-0');
+
+  const docsRow = Array.from(root.querySelectorAll('.dd-preview-row')).find((row) => row.title === 'docs');
+  docsRow.click();
+  await waitFor(() => Array.from(root.querySelectorAll('.dd-preview-row')).some((row) => row.title === 'docs/hello.txt'), 'ZIP folder expanded');
+  Array.from(root.querySelectorAll('.dd-preview-row')).find((row) => row.title === 'docs/hello.txt').click();
+  await waitFor(() => root.querySelector('.dd-preview-text')?.textContent === '你好，DiskDownloader!\nLine two.\n', 'Baidu ZIP text preview');
   assert.deepEqual(jsdomErrors, []);
 });
 

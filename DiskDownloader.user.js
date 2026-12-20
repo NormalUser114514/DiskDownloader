@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网盘下载助手（DiskDownloader）
 // @namespace    disk-downloader
-// @version      1.2.0
+// @version      1.2.1
 // @description  在百度网盘 / 夸克网盘分享页解析文件，在线预览 ZIP/RAR/7z 及其中的 Word/Excel/PowerPoint/PDF 等常见文档，并生成 Gopeed、cURL、aria2 下载任务
 // @author       DiskDownloader
 // @match        https://pan.baidu.com/s/*
@@ -42,7 +42,7 @@
   // ==========================================================================
 
   const APP_NAME = '网盘下载助手';
-  const APP_VERSION = '1.2.0';
+  const APP_VERSION = '1.2.1';
 
   // 夸克换链接口要求客户端 UA。
   const QUARK_CLIENT_UA =
@@ -402,18 +402,24 @@
 
     if (host === 'pan.baidu.com' || host === 'yun.baidu.com') {
       let surl = '';
+      let shareCode = '';
       const pathMatch = url.pathname.match(/^\/s\/([A-Za-z0-9_-]+)/);
       if (pathMatch) {
         const raw = pathMatch[1];
-        surl = raw.startsWith('1') ? raw.slice(1) : raw;
+        shareCode = raw;
+        // /s/<shareCode> 的首字符是链接类型前缀（旧链接为 1，文件夹分享可能是 5 等），
+        // 列表接口的 shorturl 参数需要去掉这一位。
+        surl = raw.length > 1 ? raw.slice(1) : raw;
       } else if (/^\/share\/init\/?$/i.test(url.pathname)) {
         surl = url.searchParams.get('surl') || '';
+        shareCode = surl ? '1' + surl : '';
       }
       if (!surl) return null;
       return {
         platform: 'baidu',
-        id: '1' + surl,
+        id: shareCode,
         surl,
+        shareCode,
         passcode: url.searchParams.get('pwd') || ''
       };
     }
@@ -559,7 +565,7 @@
     return buildUrl(BAIDU_ORIGIN + '/share/list', params);
   }
 
-  function buildBaiduTplConfigUrl({ surl, bdstoken = '', logid = '' }) {
+  function buildBaiduTplConfigUrl({ surl, shareCode = '', bdstoken = '', logid = '' }) {
     return buildUrl(BAIDU_ORIGIN + '/share/tplconfig', {
       fields: 'sign,timestamp',
       channel: 'chunlei',
@@ -567,7 +573,7 @@
       app_id: '250528',
       clienttype: '0',
       view_mode: '1',
-      surl: '1' + String(surl),
+      surl: String(shareCode || ('1' + String(surl))),
       bdstoken,
       logid
     });
@@ -1789,6 +1795,7 @@ lzma1/lib/index.js:
       passcode,
       context: {
         surl: link.surl,
+        shareCode: link.shareCode || ('1' + link.surl),
         shareUk,
         shareId,
         sekey,
@@ -1883,6 +1890,7 @@ lzma1/lib/index.js:
       const response = await baiduRequestJson({
         url: buildBaiduTplConfigUrl({
           surl: ctx.surl,
+          shareCode: ctx.shareCode || ('1' + ctx.surl),
           bdstoken: ctx.bdstoken || '',
           logid
         }),
