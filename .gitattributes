@@ -1,0 +1,3 @@
+tests/fixtures/preview/*.zip binary
+tests/fixtures/preview/*.rar binary
+tests/fixtures/preview/*.7z binary

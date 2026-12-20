@@ -1,0 +1,403 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { JSDOM, VirtualConsole } = require('jsdom');
+
+const core = require('../DiskDownloader.user.js');
+const userscript = fs.readFileSync(path.join(__dirname, '..', 'DiskDownloader.user.js'), 'utf8');
+const fixtureDir = path.join(__dirname, 'fixtures', 'preview');
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function createPreviewDom({ sample = 'demo.zip', displayName = sample, rangeMode = 'range' } = {}) {
+  const errors = [];
+  const virtualConsole = new VirtualConsole();
+  virtualConsole.on('jsdomError', (error) => {
+    const message = String(error && error.message ? error.message : error);
+    if (!message.includes('Could not parse CSS stylesheet')) errors.push(message);
+  });
+  virtualConsole.on('error', (...args) => errors.push(args.map(String).join(' ')));
+  const dom = new JSDOM('<!doctype html><html><head><meta charset="utf-8"><title>Preview fixture</title></head><body></body></html>', {
+    url: 'https://pan.quark.cn/s/previewtest',
+    runScripts: 'dangerously',
+    pretendToBeVisual: true,
+    virtualConsole
+  });
+  const window = dom.window;
+  window.unsafeWindow = window;
+
+  // jsdom 没有实现这些浏览器 API；测试时借用 Node 的 Web API。
+  Object.defineProperty(window, 'crypto', { value: globalThis.crypto, configurable: true });
+  window.Response = globalThis.Response;
+  window.TextEncoder = globalThis.TextEncoder;
+  window.ReadableStream = globalThis.ReadableStream;
+  window.TransformStream = globalThis.TransformStream;
+  window.DecompressionStream = globalThis.DecompressionStream;
+  window.HTMLMediaElement.prototype.canPlayType = () => 'maybe';
+  // jsdom 的 Blob 也缺少 stream()；unrarit 在解压压缩的 RAR 条目时会用它解码内嵌 WASM。
+  if (typeof window.Blob.prototype.stream !== 'function') {
+    window.Blob.prototype.stream = function stream() {
+      const blob = this;
+      return new window.ReadableStream({
+        async start(controller) {
+          const bytes = new window.Uint8Array(await blob.arrayBuffer());
+          for (let offset = 0; offset < bytes.length; offset += 65536) {
+            controller.enqueue(bytes.slice(offset, Math.min(bytes.length, offset + 65536)));
+          }
+          controller.close();
+        }
+      });
+    };
+  }
+
+  let nextObjectUrl = 0;
+  const activeObjectUrls = new Set();
+  window.URL.createObjectURL = () => {
+    const url = 'blob:preview-' + (++nextObjectUrl);
+    activeObjectUrls.add(url);
+    return url;
+  };
+  window.URL.revokeObjectURL = (url) => activeObjectUrls.delete(url);
+
+  const bytes = new window.Uint8Array(fs.readFileSync(path.join(fixtureDir, sample)));
+  const calls = {
+    api: [],
+    range: [],
+    activeObjectUrls,
+    bytes
+  };
+  window.__previewCalls = calls;
+  window.__settings = {};
+  window.GM_getValue = (key, fallback) => (key in window.__settings ? window.__settings[key] : fallback);
+  window.GM_setValue = (key, value) => {
+    window.__settings[key] = value;
+  };
+  window.GM_setClipboard = () => {};
+  window.GM_registerMenuCommand = () => {};
+  window.GM_cookie = {
+    list: (details, callback) => setTimeout(() => callback([{ name: '__puus', value: 'puus-test' }], null), 0)
+  };
+  window.fetch = async () => new Response('unexpected fetch in preview fixture', { status: 500 });
+
+  const rootList = [{
+    fid: 'archiveFid',
+    file_name: displayName,
+    dir: false,
+    file_type: 1,
+    size: bytes.byteLength,
+    share_fid_token: 'tok-archive'
+  }];
+
+  window.GM_xmlhttpRequest = (options) => {
+    if (options.responseType === 'arraybuffer') {
+      calls.range.push({ url: options.url, headers: options.headers });
+      const match = /^bytes=(\d+)-(\d+)$/.exec(String(options.headers.Range || options.headers.range || ''));
+      const total = bytes.byteLength;
+      setTimeout(() => {
+        if (rangeMode === 'ignore') {
+          if (options.onload) {
+            options.onload({
+              status: 200,
+              response: bytes.buffer.slice(0),
+              responseHeaders: 'content-type: application/octet-stream\r\ncontent-length: ' + total + '\r\naccept-ranges: none',
+              finalUrl: options.url
+            });
+          }
+          return;
+        }
+        if (!match) {
+          if (options.onerror) options.onerror(new Error('Range header missing'));
+          return;
+        }
+        const start = Number(match[1]);
+        const end = Math.min(Number(match[2]), total - 1);
+        const slice = bytes.slice(start, end + 1);
+        if (options.onload) {
+          options.onload({
+            status: 206,
+            response: slice.buffer,
+            responseHeaders:
+              'content-type: application/octet-stream\r\ncontent-length: ' + slice.byteLength +
+              '\r\ncontent-range: bytes ' + start + '-' + end + '/' + total + '\r\naccept-ranges: bytes',
+            finalUrl: options.url
+          });
+        }
+      }, 0);
+      return { abort() {} };
+    }
+
+    calls.api.push({ url: options.url, method: options.method, data: options.data, headers: options.headers });
+    let body;
+    let status = 200;
+    try {
+      if (options.url.includes('/share/sharepage/token')) {
+        body = { code: 0, data: { stoken: 'stoken-test', title: 'preview test' } };
+      } else if (options.url.includes('/share/sharepage/detail')) {
+        const pdir = new URL(options.url).searchParams.get('pdir_fid');
+        const list = pdir === '0' ? rootList : [];
+        body = { code: 0, data: { list }, metadata: { _total: list.length } };
+      } else if (options.url.includes('/file/download')) {
+        const request = JSON.parse(options.data);
+        body = {
+          code: 0,
+          data: (request.fids || []).map((fid) => ({
+            fid,
+            file_name: displayName,
+            size: bytes.byteLength,
+            download_url: 'https://dl.quark.cn/mock/' + encodeURIComponent(fid)
+          }))
+        };
+      } else {
+        status = 404;
+        body = { code: 404, message: 'no preview fixture for ' + options.url };
+      }
+    } catch (error) {
+      status = 500;
+      body = { code: 500, message: error.message };
+    }
+    setTimeout(() => {
+      if (options.onload) {
+        options.onload({
+          status,
+          responseText: JSON.stringify(body),
+          responseHeaders: 'content-type: application/json',
+          finalUrl: options.url
+        });
+      }
+    }, 0);
+    return { abort() {} };
+  };
+
+  window.eval(userscript);
+  return { dom, window, errors, calls };
+}
+
+function shadow(window) {
+  const host = window.document.getElementById('disk-downloader-root');
+  assert.ok(host, 'userscript root should exist');
+  assert.ok(host.shadowRoot, 'shadow root should exist');
+  return host.shadowRoot;
+}
+
+function findRow(window, displayName) {
+  return Array.from(shadow(window).querySelectorAll('.dd-row')).find((row) => {
+    const name = row.querySelector('.dd-name');
+    return name && name.textContent === displayName;
+  });
+}
+
+function previewRow(window, title) {
+  return Array.from(shadow(window).querySelectorAll('.dd-preview-row')).find((row) => row.title === title);
+}
+
+async function waitFor(condition, description, timeout = 8000) {
+  const started = Date.now();
+  let lastError = null;
+  while (Date.now() - started < timeout) {
+    try {
+      if (condition()) return;
+    } catch (error) {
+      lastError = error;
+    }
+    await sleep(20);
+  }
+  throw new Error('Timed out waiting for ' + description + (lastError ? ': ' + lastError.message : ''));
+}
+
+async function openPreview(window, displayName) {
+  const root = shadow(window);
+  root.querySelector('.dd-fab').click();
+  await waitFor(() => Boolean(findRow(window, displayName)), 'file row');
+  await waitFor(() => Boolean(findRow(window, displayName).querySelector('[data-action="preview"]')), 'preview action');
+  findRow(window, displayName).querySelector('[data-action="preview"]').click();
+  await waitFor(() => !root.querySelector('[data-role="preview"]').hidden, 'preview overlay');
+}
+
+function previewText(window) {
+  return shadow(window).querySelector('[data-role="preview-view"]').textContent;
+}
+
+test('preview helpers classify common media and treat unknown files as text', () => {
+  assert.equal(core.getPreviewFileKind('movie.MP4'), 'video');
+  assert.equal(core.getPreviewFileKind('picture.JPG'), 'image');
+  assert.equal(core.getPreviewFileKind('song.mp3'), 'audio');
+  assert.equal(core.getPreviewFileKind('manual.pdf'), 'pdf');
+  assert.equal(core.getPreviewFileKind('src/main.cpp'), 'text');
+  assert.equal(core.getPreviewFileKind('data/raw.dat'), 'text');
+  assert.equal(core.getPreviewFileKind('image.svg'), 'text');
+  assert.equal(core.getPreviewMime('movie.mp4'), 'video/mp4');
+  assert.equal(core.getPreviewMime('picture.jpeg'), 'image/jpeg');
+  assert.equal(core.getPreviewMime('raw.dat'), 'text/plain;charset=utf-8');
+
+  assert.equal(core.getArchivePreviewCandidate('archive.ZIP'), 'archive');
+  assert.equal(core.getArchivePreviewCandidate('archive.rar'), 'archive');
+  assert.equal(core.getArchivePreviewCandidate('archive.7z'), 'archive');
+  assert.equal(core.getArchivePreviewCandidate('archive.zip.001'), 'split');
+  assert.equal(core.getArchivePreviewCandidate('archive.part1.rar'), 'split');
+  assert.equal(core.getArchivePreviewCandidate('archive.r00'), 'split');
+  assert.equal(core.getArchivePreviewCandidate('notes.txt'), '');
+
+  assert.equal(core.decodePreviewText(Buffer.from('你好，世界\n', 'utf8')), '你好，世界\n');
+  assert.equal(core.decodePreviewText(Buffer.from([0xff, 0xfe, 0x60, 0x4f, 0x7d, 0x59])), '你好');
+  assert.equal(core.decodePreviewText(new Uint8Array(0)), '');
+});
+
+test('ZIP preview: auto-resolve, list all entries, text fallback, image/video and search', async (t) => {
+  const { dom, window, errors, calls } = createPreviewDom({ sample: 'demo.zip', displayName: 'demo.zip' });
+  t.after(() => dom.window.close());
+  const root = shadow(window);
+
+  await openPreview(window, 'demo.zip');
+  const fileRow = findRow(window, 'demo.zip');
+  await waitFor(() => root.querySelectorAll('.dd-preview-row').length === 9, 'ZIP entries listed');
+
+  assert.equal(root.querySelector('[data-role="preview-title"]').textContent, 'demo.zip');
+  assert.equal(root.querySelector('[data-role="preview-format"]').textContent, 'ZIP');
+  assert.equal(root.querySelector('[data-role="preview-subtitle"]').textContent, '8 个文件 · 1 个文件夹');
+  assert.equal(root.querySelector('[data-role="preview-count"]').textContent, '共 9 项');
+  assert.deepEqual(
+    Array.from(root.querySelectorAll('.dd-preview-row-name')).map((item) => item.textContent),
+    ['docs/hello.txt', '资料/说明.txt', 'src/main.cpp', 'data/raw.dat', 'pics/pixel.png', 'movies/tiny.mp4', 'empty.txt', 'logs/big.txt', 'folder/']
+  );
+  assert.equal(fileRow.querySelector('[data-action="preview"]').textContent, '预览');
+  assert.ok(fileRow.querySelector('[data-action="gopeed"]'), 'opening preview should resolve the archive link');
+  assert.ok(calls.api.some((call) => call.url.includes('/file/download')), 'single-file link resolution should be called');
+  assert.ok(calls.range.length >= 2, 'Range requests should be issued');
+  assert.equal(calls.range[0].headers.Range, 'bytes=0-0');
+
+  previewRow(window, 'docs/hello.txt').click();
+  await waitFor(() => root.querySelector('.dd-preview-text')?.textContent === '你好，DiskDownloader!\nLine two.\n', 'Chinese text preview');
+  assert.equal(root.querySelector('[data-role="preview-file-name"]').textContent, 'docs/hello.txt');
+
+  previewRow(window, '资料/说明.txt').click();
+  await waitFor(() => root.querySelector('.dd-preview-text')?.textContent.includes('中文文件名和内容测试'), 'Chinese path preview');
+
+  previewRow(window, 'src/main.cpp').click();
+  await waitFor(() => root.querySelector('.dd-preview-text')?.textContent.includes('#include <iostream>'), 'C++ text preview');
+
+  previewRow(window, 'data/raw.dat').click();
+  await waitFor(() => Boolean(root.querySelector('.dd-preview-text')) && !root.querySelector('.dd-spinner'), 'unknown binary treated as text');
+  assert.ok(root.querySelector('.dd-preview-text').textContent.length > 0);
+  assert.match(root.querySelector('[data-role="preview-file-meta"]').textContent, /按文本预览/);
+
+  previewRow(window, 'logs/big.txt').click();
+  await waitFor(() => Boolean(root.querySelector('.dd-preview-note')), 'large text truncation notice');
+  assert.match(root.querySelector('.dd-preview-note').textContent, /仅预览前/);
+  assert.equal(root.querySelector('.dd-preview-text').textContent.length, 1024 * 1024);
+
+  previewRow(window, 'pics/pixel.png').click();
+  await waitFor(() => Boolean(root.querySelector('img.dd-preview-media')), 'image element');
+  assert.match(root.querySelector('img.dd-preview-media').getAttribute('src'), /^blob:/);
+  assert.equal(root.querySelector('img.dd-preview-media').alt, 'pics/pixel.png');
+
+  previewRow(window, 'movies/tiny.mp4').click();
+  await waitFor(() => Boolean(root.querySelector('video.dd-preview-media')), 'video element');
+  assert.equal(root.querySelector('video.dd-preview-media').controls, true);
+  assert.match(root.querySelector('video.dd-preview-media').getAttribute('src'), /^blob:/);
+  assert.equal(calls.activeObjectUrls.size, 1, 'old media object URLs should be revoked when switching files');
+
+  const search = root.querySelector('[data-role="preview-search"]');
+  search.value = 'main.cpp';
+  search.dispatchEvent(new window.Event('input', { bubbles: true }));
+  await waitFor(() => root.querySelectorAll('.dd-preview-row').length === 1, 'search filter');
+  assert.equal(previewRow(window, 'src/main.cpp').title, 'src/main.cpp');
+  assert.match(root.querySelector('[data-role="preview-count"]').textContent, /匹配 1 \/ 9/);
+
+  search.value = '';
+  search.dispatchEvent(new window.Event('input', { bubbles: true }));
+  await waitFor(() => root.querySelectorAll('.dd-preview-row').length === 9, 'search reset');
+  assert.equal(root.querySelector('[data-role="preview-count"]').textContent, '共 9 项');
+
+  root.querySelector('[data-role="preview-close"]').click();
+  assert.equal(root.querySelector('[data-role="preview"]').hidden, true);
+  assert.equal(calls.activeObjectUrls.size, 0, 'all object URLs should be revoked on close');
+  assert.equal(root.querySelector('.dd-panel').hidden, false, 'closing preview should keep the main panel open');
+  assert.deepEqual(errors, []);
+});
+
+test('RAR preview: lists directories and reads a compressed RAR entry through Range', async (t) => {
+  const { dom, window, errors } = createPreviewDom({ sample: 'stuff.rar', displayName: 'stuff.rar' });
+  t.after(() => dom.window.close());
+  const root = shadow(window);
+
+  await openPreview(window, 'stuff.rar');
+  await waitFor(() => root.querySelectorAll('.dd-preview-row').length === 8, 'RAR entries listed');
+  assert.equal(root.querySelector('[data-role="preview-format"]').textContent, 'RAR');
+  assert.equal(root.querySelector('[data-role="preview-subtitle"]').textContent, '6 个文件 · 2 个文件夹');
+  assert.ok(Array.from(root.querySelectorAll('.dd-preview-row-name')).some((item) => item.textContent.includes('ⓤⓝⓘⓒⓞⓓⓔ')));
+  assert.equal(previewRow(window, 'stuff/birds/').disabled, true);
+
+  previewRow(window, 'stuff/long.txt').click();
+  await waitFor(() => root.querySelector('.dd-preview-text')?.textContent.length === 1601, 'compressed RAR text preview');
+  assert.ok(root.querySelector('.dd-preview-text').textContent.startsWith('compress'));
+
+  root.querySelector('[data-role="preview-close"]').click();
+  assert.equal(root.querySelector('[data-role="preview"]').hidden, true);
+  findRow(window, 'stuff.rar').querySelector('[data-action="preview"]').click();
+  await waitFor(() => root.querySelectorAll('.dd-preview-row').length === 8, 'RAR preview can be reopened after disposal');
+  assert.deepEqual(errors, []);
+});
+
+test('7z preview: reads a later entry from a restart-seeking archive', async (t) => {
+  const { dom, window, errors } = createPreviewDom({ sample: 'simple.7z', displayName: 'simple.7z' });
+  t.after(() => dom.window.close());
+  const root = shadow(window);
+
+  await openPreview(window, 'simple.7z');
+  await waitFor(() => root.querySelectorAll('.dd-preview-row').length === 2, '7z entries listed');
+  assert.equal(root.querySelector('[data-role="preview-format"]').textContent, '7Z');
+  assert.equal(root.querySelector('[data-role="preview-subtitle"]').textContent, '2 个文件');
+  assert.deepEqual(Array.from(root.querySelectorAll('.dd-preview-row-name')).map((item) => item.textContent), ['a.txt', 'b.bin']);
+
+  previewRow(window, 'b.bin').click();
+  await waitFor(() => root.querySelector('.dd-preview-text')?.textContent.startsWith('bravo'), '7z solid entry preview');
+  assert.equal(root.querySelector('.dd-preview-text').textContent.length, 1800);
+  assert.deepEqual(errors, []);
+});
+
+test('preview entry list is virtualized and can scroll to every entry', async (t) => {
+  const { dom, window, errors } = createPreviewDom({ sample: 'many.zip', displayName: 'many.zip' });
+  t.after(() => dom.window.close());
+  const root = shadow(window);
+
+  await openPreview(window, 'many.zip');
+  await waitFor(() => root.querySelector('[data-role="preview-count"]').textContent === '共 120 项', 'many entries loaded');
+  await waitFor(() => root.querySelectorAll('.dd-preview-row').length > 0, 'some rows rendered');
+  const initialCount = root.querySelectorAll('.dd-preview-row').length;
+  assert.ok(initialCount < 120, 'virtualized list should not render every row at once');
+  assert.ok(previewRow(window, 'batch/file-000.txt'));
+  assert.equal(previewRow(window, 'batch/file-119.txt'), undefined);
+
+  const list = root.querySelector('[data-role="preview-list"]');
+  list.scrollTop = 100 * 36;
+  list.dispatchEvent(new window.Event('scroll'));
+  await waitFor(() => Boolean(previewRow(window, 'batch/file-119.txt')), 'last entry rendered after scrolling');
+  assert.equal(previewRow(window, 'batch/file-000.txt'), undefined);
+  assert.deepEqual(errors, []);
+});
+
+test('encrypted, multi-volume and Range-unsupported archives show clear unsupported messages', async () => {
+  const cases = [
+    { label: 'encrypted RAR', sample: 'encrypted.rar', displayName: 'encrypted.rar', expected: /不支持加密压缩包/ },
+    { label: 'encrypted 7z', sample: 'encrypted.7z', displayName: 'encrypted.7z', expected: /不支持加密压缩包/ },
+    { label: 'encrypted ZIP', sample: 'zipcrypto.zip', displayName: 'zipcrypto.zip', expected: /不支持加密压缩包/ },
+    { label: 'split RAR', sample: 'demo.zip', displayName: 'demo.part1.rar', expected: /不支持分卷压缩包/ },
+    { label: 'Range unsupported', sample: 'demo.zip', displayName: 'demo.zip', rangeMode: 'ignore', expected: /不支持分段读取/ }
+  ];
+  for (const item of cases) {
+    const { dom, window, errors } = createPreviewDom(item);
+    try {
+      await openPreview(window, item.displayName);
+      await waitFor(() => item.expected.test(previewText(window)), item.label + ' message');
+      assert.ok(shadow(window).querySelector('[data-role="preview"]').hidden === false, item.label + ' overlay should remain usable');
+      assert.deepEqual(errors, [], item.label + ' should not produce jsdom errors');
+      if (item.label === 'split RAR') {
+        assert.equal(window.__previewCalls.range.length, 0, 'split archives should be rejected before any Range request');
+      }
+    } finally {
+      dom.window.close();
+    }
+  }
+});
