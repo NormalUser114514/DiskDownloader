@@ -253,17 +253,25 @@ async function clickPreviewFile(window, fullPath) {
   previewRow(window, fullPath).click();
 }
 
-test('preview helpers classify common media and treat unknown files as text', () => {
+test('preview helpers classify common media, Office documents and unsupported files', () => {
   assert.equal(core.getPreviewFileKind('movie.MP4'), 'video');
   assert.equal(core.getPreviewFileKind('picture.JPG'), 'image');
   assert.equal(core.getPreviewFileKind('song.mp3'), 'audio');
   assert.equal(core.getPreviewFileKind('manual.pdf'), 'pdf');
+  assert.equal(core.getPreviewFileKind('manual.docx'), 'docx');
+  assert.equal(core.getPreviewFileKind('report.xlsx'), 'xlsx');
+  assert.equal(core.getPreviewFileKind('slides.pptx'), 'pptx');
   assert.equal(core.getPreviewFileKind('src/main.cpp'), 'text');
-  assert.equal(core.getPreviewFileKind('data/raw.dat'), 'text');
+  assert.equal(core.getPreviewFileKind('notes.txt'), 'text');
+  assert.equal(core.getPreviewFileKind('data/raw.dat'), 'unsupported');
+  assert.equal(core.getPreviewFileKind('legacy.doc'), 'unsupported');
+  assert.equal(core.getPreviewFileKind('legacy.xls'), 'unsupported');
+  assert.equal(core.getPreviewFileKind('legacy.ppt'), 'unsupported');
   assert.equal(core.getPreviewFileKind('image.svg'), 'text');
   assert.equal(core.getPreviewMime('movie.mp4'), 'video/mp4');
   assert.equal(core.getPreviewMime('picture.jpeg'), 'image/jpeg');
-  assert.equal(core.getPreviewMime('raw.dat'), 'text/plain;charset=utf-8');
+  assert.equal(core.getPreviewMime('raw.dat'), 'application/octet-stream');
+  assert.equal(core.getPreviewMime('manual.docx'), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
 
   assert.equal(core.getArchivePreviewCandidate('archive.ZIP'), 'archive');
   assert.equal(core.getArchivePreviewCandidate('archive.rar'), 'archive');
@@ -278,7 +286,7 @@ test('preview helpers classify common media and treat unknown files as text', ()
   assert.equal(core.decodePreviewText(new Uint8Array(0)), '');
 });
 
-test('ZIP preview: auto-resolve, list all entries, text fallback, image/video and search', async (t) => {
+test('ZIP preview: auto-resolve, tree entries, text, unsupported format, media and search', async (t) => {
   const { dom, window, errors, calls } = createPreviewDom({ sample: 'demo.zip', displayName: 'demo.zip' });
   t.after(() => dom.window.close());
   const root = shadow(window);
@@ -315,9 +323,9 @@ test('ZIP preview: auto-resolve, list all entries, text fallback, image/video an
   await waitFor(() => root.querySelector('.dd-preview-text')?.textContent.includes('#include <iostream>'), 'C++ text preview');
 
   await clickPreviewFile(window, 'data/raw.dat');
-  await waitFor(() => Boolean(root.querySelector('.dd-preview-text')) && !root.querySelector('.dd-spinner'), 'unknown binary treated as text');
-  assert.ok(root.querySelector('.dd-preview-text').textContent.length > 0);
-  assert.match(root.querySelector('[data-role="preview-file-meta"]').textContent, /按文本预览/);
+  await waitFor(() => previewText(window).includes('不支持预览此格式'), 'unknown binary format rejected');
+  assert.equal(root.querySelector('.dd-preview-text'), null, 'unknown binary format should not be decoded as text');
+  assert.match(root.querySelector('[data-role="preview-file-meta"]').textContent, /不支持预览此格式/);
 
   await clickPreviewFile(window, 'logs/big.txt');
   await waitFor(() => Boolean(root.querySelector('.dd-preview-note')), 'large text truncation notice');
@@ -409,19 +417,107 @@ test('RAR preview: lists directories and reads a compressed RAR entry through Ra
 });
 
 test('7z preview: reads a later entry from a restart-seeking archive', async (t) => {
-  const { dom, window, errors } = createPreviewDom({ sample: 'simple.7z', displayName: 'simple.7z' });
+  const { dom, window, errors } = createPreviewDom({ sample: 'solid_texts.7z', displayName: 'solid_texts.7z' });
   t.after(() => dom.window.close());
   const root = shadow(window);
 
-  await openPreview(window, 'simple.7z');
+  await openPreview(window, 'solid_texts.7z');
   await waitFor(() => root.querySelectorAll('.dd-preview-row').length === 2, '7z entries listed');
   assert.equal(root.querySelector('[data-role="preview-format"]').textContent, '7Z');
   assert.equal(root.querySelector('[data-role="preview-subtitle"]').textContent, '2 个文件');
-  assert.deepEqual(Array.from(root.querySelectorAll('.dd-preview-row-name')).map((item) => item.textContent), ['a.txt', 'b.bin']);
+  assert.deepEqual(Array.from(root.querySelectorAll('.dd-preview-row-name')).map((item) => item.textContent), ['a.txt', 'b.txt']);
 
-  previewRow(window, 'b.bin').click();
-  await waitFor(() => root.querySelector('.dd-preview-text')?.textContent.startsWith('bravo'), '7z solid entry preview');
-  assert.equal(root.querySelector('.dd-preview-text').textContent.length, 1800);
+  previewRow(window, 'b.txt').click();
+  await waitFor(() => root.querySelector('.dd-preview-text')?.textContent.startsWith('bravo text from the second solid entry'), '7z solid entry preview');
+  assert.ok(root.querySelector('.dd-preview-text').textContent.length > 1000);
+  assert.deepEqual(errors, []);
+});
+
+test('Office previews: docx, xlsx, pptx and pdf are readable; unsupported formats are rejected', async (t) => {
+  const { dom, window, errors, calls } = createPreviewDom({ sample: 'office_samples.zip', displayName: 'office_samples.zip' });
+  t.after(() => dom.window.close());
+  const root = shadow(window);
+
+  await openPreview(window, 'office_samples.zip');
+  await waitFor(() => root.querySelector('[data-role="preview-count"]').textContent === '共 7 项', 'office archive entries loaded');
+  assert.deepEqual(
+    Array.from(root.querySelectorAll('.dd-preview-row-name')).map((item) => item.textContent),
+    ['word', 'excel', 'slides', 'docs', 'legacy', 'data']
+  );
+
+  await clickPreviewFile(window, 'word/sample.docx');
+  await waitFor(() => Boolean(root.querySelector('.dd-office-document')), 'DOCX rendered');
+  const wordDocument = root.querySelector('.dd-office-document');
+  assert.match(wordDocument.textContent, /DiskDownloader Word 示例/);
+  assert.match(wordDocument.textContent, /这是一个用于测试 \.docx 文本预览的段落。/);
+  assert.match(wordDocument.textContent, /第二段：包含 English words and symbols #1。/);
+  assert.equal(wordDocument.querySelector('h1')?.textContent, 'DiskDownloader Word 示例');
+  assert.equal(wordDocument.querySelector('h2')?.textContent, '二级标题');
+  assert.ok(wordDocument.querySelectorAll('p.dd-office-list').length >= 2, 'Word list paragraphs should be marked');
+  assert.match(wordDocument.textContent, /• 列表项一/);
+  const wordTableRows = Array.from(wordDocument.querySelectorAll('.dd-office-table tr'));
+  assert.equal(wordTableRows.length, 3, 'Word table should render all rows');
+  assert.match(wordTableRows[1].textContent, /名称/);
+  assert.match(wordTableRows[1].textContent, /DiskDownloader/);
+  assert.match(wordTableRows[2].textContent, /可预览/);
+  assert.match(root.querySelector('[data-role="preview-file-meta"]').textContent, /Word 文档/);
+
+  await clickPreviewFile(window, 'excel/sample.xlsx');
+  await waitFor(() => root.querySelectorAll('.dd-xlsx-tab').length === 2 && Boolean(root.querySelector('.dd-xlsx-table tbody')), 'XLSX rendered');
+  assert.deepEqual(Array.from(root.querySelectorAll('.dd-xlsx-tab')).map((button) => button.textContent), ['销售数据', '备注']);
+  assert.deepEqual(Array.from(root.querySelectorAll('.dd-xlsx-table thead th')).map((cell) => cell.textContent), ['', 'A', 'B', 'C', 'D']);
+  const readRows = () =>
+    Array.from(root.querySelectorAll('.dd-xlsx-table tbody tr')).map((row) =>
+      Array.from(row.children).map((cell) => cell.textContent)
+    );
+  assert.deepEqual(readRows(), [
+    ['1', '名称', '数量', '金额', '日期'],
+    ['2', '苹果', '12', '3.5', '2026-12-20'],
+    ['3', '香蕉', '5', '2.25', '2026-12-21'],
+    ['4', '合计', '17', '53.25', '']
+  ]);
+  root.querySelectorAll('.dd-xlsx-tab')[1].click();
+  await waitFor(() => root.querySelector('.dd-xlsx-tab.is-active')?.textContent === '备注' && readRows().some((row) => row.includes('DiskDownloader Excel 预览测试')), 'XLSX second sheet');
+  assert.ok(readRows().some((row) => row.includes('第二张工作表')));
+  assert.match(root.querySelector('.dd-office-sheet').textContent, /DiskDownloader Excel 预览测试/);
+
+  await clickPreviewFile(window, 'excel/shared.xlsx');
+  await waitFor(
+    () =>
+      root.querySelector('.dd-xlsx-tab.is-active')?.textContent === '共享字符串' &&
+      Array.from(root.querySelectorAll('.dd-xlsx-table tbody tr')).some((row) => row.textContent.includes('张三')),
+    'XlsxWriter shared-strings workbook rendered'
+  );
+  assert.deepEqual(readRows(), [
+    ['1', '姓名', '数量', '日期', '公式结果'],
+    ['2', '张三', '42', '2026-12-20', '84']
+  ]);
+
+  await clickPreviewFile(window, 'slides/sample.pptx');
+  await waitFor(() => root.querySelectorAll('.dd-office-slide').length === 2, 'PPTX slides rendered');
+  const slideTexts = Array.from(root.querySelectorAll('.dd-office-slide')).map((slide) => slide.textContent);
+  assert.match(slideTexts[0], /幻灯片 1/);
+  assert.match(slideTexts[0], /DiskDownloader 演示文稿/);
+  assert.match(slideTexts[0], /幻灯片文字预览测试/);
+  assert.match(slideTexts[1], /幻灯片 2/);
+  assert.match(slideTexts[1], /第二页标题/);
+  assert.match(slideTexts[1], /第一条要点/);
+  assert.match(slideTexts[1], /第二条要点/);
+
+  await clickPreviewFile(window, 'docs/sample.pdf');
+  await waitFor(() => Boolean(root.querySelector('iframe.dd-preview-pdf')), 'PDF iframe rendered');
+  assert.match(root.querySelector('iframe.dd-preview-pdf').getAttribute('src'), /^blob:/);
+
+  const rangeCallsBeforeUnsupported = calls.range.length;
+  await clickPreviewFile(window, 'legacy/old.doc');
+  await waitFor(() => previewText(window).includes('不支持预览此格式'), 'legacy .doc rejected');
+  assert.equal(root.querySelector('.dd-office-document'), null);
+  assert.equal(calls.range.length, rangeCallsBeforeUnsupported, 'unsupported formats should not trigger extra Range reads');
+
+  await clickPreviewFile(window, 'data/unknown.dat');
+  await waitFor(() => previewText(window).includes('不支持预览此格式'), 'unknown .dat rejected');
+  assert.match(root.querySelector('[data-role="preview-file-meta"]').textContent, /不支持预览此格式/);
+  assert.equal(root.querySelector('.dd-preview-text'), null);
   assert.deepEqual(errors, []);
 });
 

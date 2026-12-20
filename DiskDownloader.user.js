@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         网盘下载助手（DiskDownloader）
 // @namespace    disk-downloader
-// @version      1.1.2
-// @description  在百度网盘 / 夸克网盘分享页解析文件、在线预览 ZIP/RAR/7z 压缩包，并生成交给 Gopeed、cURL、aria2 的下载任务
+// @version      1.2.0
+// @description  在百度网盘 / 夸克网盘分享页解析文件，在线预览 ZIP/RAR/7z 及其中的 Word/Excel/PowerPoint/PDF 等常见文档，并生成 Gopeed、cURL、aria2 下载任务
 // @author       DiskDownloader
 // @match        https://pan.baidu.com/s/*
 // @match        https://yun.baidu.com/s/*
@@ -42,7 +42,7 @@
   // ==========================================================================
 
   const APP_NAME = '网盘下载助手';
-  const APP_VERSION = '1.1.2';
+  const APP_VERSION = '1.2.0';
 
   // 夸克换链接口要求客户端 UA。
   const QUARK_CLIENT_UA =
@@ -273,15 +273,39 @@
     opus: ['audio', 'audio/ogg'],
     weba: ['audio', 'audio/webm'],
     wma: ['audio', 'audio/x-ms-wma'],
-    pdf: ['pdf', 'application/pdf']
+    pdf: ['pdf', 'application/pdf'],
+    docx: ['docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+    xlsx: ['xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+    pptx: ['pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation']
   };
+
+  const PREVIEW_TEXT_EXTENSIONS = new Set([
+    'txt', 'text', 'log', 'md', 'markdown', 'mdx', 'rst',
+    'json', 'jsonc', 'json5', 'xml', 'xsl', 'xsd', 'svg',
+    'html', 'htm', 'css', 'scss', 'sass', 'less', 'csv', 'tsv',
+    'yml', 'yaml', 'toml', 'ini', 'cfg', 'conf', 'env', 'properties',
+    'sql', 'graphql', 'gql', 'proto',
+    'c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'hh', 'cs',
+    'py', 'pyw', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'java', 'kt', 'kts', 'scala',
+    'go', 'rs', 'rb', 'php', 'pl', 'lua', 'r', 'dart', 'swift', 'm', 'mm',
+    'vue', 'svelte', 'sh', 'bash', 'zsh', 'bat', 'cmd', 'ps1', 'psd1', 'psm1',
+    'tex', 'latex', 'diff', 'patch', 'nfo', 'srt', 'vtt', 'ass', 'ssa', 'gradle', 'groovy'
+  ]);
+
+  const PREVIEW_TEXT_FILENAMES = new Set([
+    'makefile', 'dockerfile', 'license', 'readme', 'changelog', 'authors', 'notice', 'procfile'
+  ]);
 
   const PREVIEW_KIND_LABELS = {
     text: '文本',
     image: '图片',
     video: '视频',
     audio: '音频',
-    pdf: 'PDF'
+    pdf: 'PDF',
+    docx: 'Word 文档',
+    xlsx: 'Excel 表格',
+    pptx: 'PowerPoint 演示文稿',
+    unsupported: '不支持预览'
   };
 
   function getPreviewBaseName(name) {
@@ -297,17 +321,22 @@
   }
 
   function getPreviewFileKind(name) {
-    const type = PREVIEW_MEDIA_TYPES[getPreviewFileExtension(name)];
-    return type ? type[0] : 'text';
+    const ext = getPreviewFileExtension(name);
+    const type = PREVIEW_MEDIA_TYPES[ext];
+    if (type) return type[0];
+    if (PREVIEW_TEXT_EXTENSIONS.has(ext)) return 'text';
+    if (!ext && PREVIEW_TEXT_FILENAMES.has(getPreviewBaseName(name).toLowerCase())) return 'text';
+    return 'unsupported';
   }
 
   function getPreviewMime(name) {
     const type = PREVIEW_MEDIA_TYPES[getPreviewFileExtension(name)];
-    return type ? type[1] : 'text/plain;charset=utf-8';
+    if (type) return type[1];
+    return getPreviewFileKind(name) === 'text' ? 'text/plain;charset=utf-8' : 'application/octet-stream';
   }
 
   function getPreviewKindLabel(kind) {
-    return PREVIEW_KIND_LABELS[kind] || '文本';
+    return PREVIEW_KIND_LABELS[kind] || '文件';
   }
 
   function getArchivePreviewCandidate(name) {
@@ -2515,6 +2544,51 @@ lzma1/lib/index.js:
     .dd-preview-pdf-actions { flex: 0 0 auto; display: flex; justify-content: flex-end; }
     .dd-preview-pdf-actions a { color: var(--accent); font-size: 11.5px; text-decoration: none; }
     .dd-preview-pdf-actions a:hover { text-decoration: underline; }
+    .dd-preview-view.dd-office-view { display: block; }
+    .dd-office-view > .dd-preview-note { margin: 0 auto 12px; max-width: 920px; }
+    .dd-office-document, .dd-office-slide, .dd-office-sheet {
+      width: 100%; max-width: 920px; margin: 0 auto 14px; padding: 20px 24px;
+      border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text);
+    }
+    .dd-office-document { font-size: 13px; line-height: 1.8; user-select: text; }
+    .dd-office-document h1, .dd-office-document h2, .dd-office-document h3,
+    .dd-office-document h4, .dd-office-document h5, .dd-office-document h6 {
+      margin: 0.9em 0 0.35em; line-height: 1.35; font-weight: 700; color: var(--text);
+    }
+    .dd-office-document h1:first-child, .dd-office-document h2:first-child, .dd-office-document h3:first-child { margin-top: 0; }
+    .dd-office-document h1 { font-size: 22px; }
+    .dd-office-document h2 { font-size: 18px; }
+    .dd-office-document h3 { font-size: 15.5px; }
+    .dd-office-document h4, .dd-office-document h5, .dd-office-document h6 { font-size: 13.5px; }
+    .dd-office-document p { margin: 0 0 0.6em; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .dd-office-document p.dd-office-list { padding-left: 1.1em; text-indent: -1.1em; }
+    .dd-office-table-wrap { max-width: 100%; overflow-x: auto; margin: 10px 0 14px; }
+    .dd-office-table, .dd-xlsx-table { border-collapse: collapse; color: var(--text); background: var(--bg); }
+    .dd-office-table { font-size: 12px; }
+    .dd-office-table td, .dd-office-table th, .dd-xlsx-table td, .dd-xlsx-table th {
+      border: 1px solid var(--border); padding: 5px 8px; vertical-align: top; text-align: left;
+      white-space: pre-wrap; overflow-wrap: anywhere;
+    }
+    .dd-office-table td { min-width: 70px; max-width: 420px; }
+    .dd-office-table th { background: var(--surface-2); font-weight: 600; }
+    .dd-office-slide { padding: 18px 22px; }
+    .dd-office-slide-title { margin: 0 0 9px; color: var(--accent); font-size: 12px; font-weight: 800; letter-spacing: .02em; }
+    .dd-office-slide p { margin: 0 0 0.55em; font-size: 13px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .dd-office-slide p:last-child { margin-bottom: 0; }
+    .dd-office-slide-empty { color: var(--muted); font-size: 12px; }
+    .dd-xlsx-tabs { display: flex; flex-wrap: wrap; gap: 6px; width: 100%; max-width: 920px; margin: 0 auto 10px; }
+    .dd-xlsx-tab {
+      border: 1px solid var(--border); border-radius: 7px; padding: 5px 10px; background: var(--bg);
+      color: var(--text); font-size: 12px; cursor: pointer;
+    }
+    .dd-xlsx-tab:hover { background: var(--surface-2); }
+    .dd-xlsx-tab.is-active { background: var(--accent-soft); border-color: transparent; color: var(--accent); font-weight: 700; }
+    .dd-xlsx-table-wrap { max-width: 100%; max-height: calc(88vh - 310px); overflow: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+    .dd-xlsx-table { width: max-content; max-width: none; font-size: 12px; }
+    .dd-xlsx-table td, .dd-xlsx-table th { min-width: 64px; max-width: 360px; }
+    .dd-xlsx-table thead th { position: sticky; top: 0; z-index: 1; background: var(--surface-2); color: var(--muted); text-align: center; font-weight: 600; }
+    .dd-xlsx-rowhead { background: var(--surface); color: var(--muted); text-align: right !important; font-variant-numeric: tabular-nums; font-weight: 600; }
+    .dd-xlsx-sheet-status { width: 100%; max-width: 920px; margin: 0 auto 8px; color: var(--muted); font-size: 11px; }
     @media (max-width: 720px) {
       .dd-fab { right: 14px; bottom: 14px; padding: 10px 15px; }
       .dd-panel {
@@ -2536,6 +2610,9 @@ lzma1/lib/index.js:
       .dd-preview-side { border-right: 0; border-bottom: 1px solid var(--border); }
       .dd-preview-title { max-width: 60vw; }
       .dd-preview-media { max-height: calc(100vh - 280px); }
+      .dd-office-view { padding: 12px; }
+      .dd-office-document, .dd-office-slide, .dd-office-sheet { padding: 16px; }
+      .dd-xlsx-table-wrap { max-height: calc(100vh - 330px); }
     }
     @media (prefers-reduced-motion: reduce) {
       .dd-root *, .dd-root *::before, .dd-root *::after { animation-duration: .001ms !important; transition-duration: .001ms !important; }
@@ -3647,6 +3724,11 @@ lzma1/lib/index.js:
     videoBytes: 200 * 1024 * 1024,
     audioBytes: 120 * 1024 * 1024,
     pdfBytes: 80 * 1024 * 1024,
+    officeBytes: 60 * 1024 * 1024,
+    officePartBytes: 24 * 1024 * 1024,
+    officeSheetRows: 2000,
+    officeSheetCols: 200,
+    officeSlides: 300,
     rangeChunkBytes: 256 * 1024,
     rangeCacheBytes: 48 * 1024 * 1024,
     rangeDirectBytes: 1024 * 1024,
@@ -3852,6 +3934,12 @@ lzma1/lib/index.js:
       return {
         title: '浏览器无法播放这个媒体文件',
         message: raw || '当前浏览器不支持该视频或音频的容器或编码。'
+      };
+    }
+    if (code === 'OFFICE_PARSE') {
+      return {
+        title: '无法解析这个文档',
+        message: raw || '文件可能已损坏、已加密，或不是当前版本支持的标准 Office 格式。'
       };
     }
     if (code === 'TOO_LARGE') {
@@ -4457,6 +4545,657 @@ lzma1/lib/index.js:
     }
   }
 
+  const PREVIEW_OFFICE_REL_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+
+  function previewOfficeResolvePath(baseDir, target) {
+    let cleaned = String(target || '').trim().replace(/\\/g, '/');
+    if (!cleaned) return '';
+    try {
+      cleaned = decodeURIComponent(cleaned);
+    } catch {
+      // 保留原始字面路径
+    }
+    if (cleaned.startsWith('/')) return cleaned.slice(1).split('/').filter(Boolean).join('/');
+    const parts = baseDir ? String(baseDir).split('/').filter(Boolean) : [];
+    for (const segment of cleaned.split('/')) {
+      if (!segment || segment === '.') continue;
+      if (segment === '..') {
+        parts.pop();
+        continue;
+      }
+      parts.push(segment);
+    }
+    return parts.join('/');
+  }
+
+  function previewOfficeFindFile(files, path) {
+    const wanted = String(path || '').toLowerCase();
+    for (const file of files) {
+      if (String(file.name || '').toLowerCase() === wanted) return file;
+    }
+    return null;
+  }
+
+  async function previewOfficeReadPart(files, path, label) {
+    const file = previewOfficeFindFile(files, path);
+    if (!file) return null;
+    if (file.size > PREVIEW_LIMITS.officePartBytes) {
+      throw new PreviewError('TOO_LARGE', '文档内部的' + (label || path) + '数据过大（' + formatBytes(file.size) + '），当前版本暂不预览。');
+    }
+    return await file.text();
+  }
+
+  function previewOfficeParseXml(text, label) {
+    if (!text) return null;
+    let doc;
+    try {
+      doc = new DOMParser().parseFromString(text, 'application/xml');
+    } catch {
+      throw new PreviewError('OFFICE_PARSE', '无法解析文档中的 ' + label + ' XML。');
+    }
+    const root = doc && doc.documentElement;
+    if (!root || root.localName === 'parsererror' || doc.getElementsByTagName('parsererror').length) {
+      throw new PreviewError('OFFICE_PARSE', '无法解析文档中的 ' + label + ' XML，文件可能已损坏。');
+    }
+    return doc;
+  }
+
+  function previewXmlElements(root, localName) {
+    if (!root) return [];
+    const list = root.getElementsByTagNameNS ? root.getElementsByTagNameNS('*', localName) : root.getElementsByTagName(localName);
+    return Array.from(list || []);
+  }
+
+  function previewXmlChild(element, localName) {
+    if (!element) return null;
+    for (const child of Array.from(element.children || [])) {
+      if (child.localName === localName) return child;
+    }
+    return null;
+  }
+
+  function previewXmlChildElements(element, localName) {
+    if (!element) return [];
+    return Array.from(element.children || []).filter((child) => child.localName === localName);
+  }
+
+  function previewXmlAttr(element, localName) {
+    if (!element) return '';
+    for (const attr of Array.from(element.attributes || [])) {
+      if (attr.localName === localName) return attr.value;
+    }
+    return '';
+  }
+
+  function previewOfficeRelId(element) {
+    if (!element) return '';
+    const direct = element.getAttribute('r:id');
+    if (direct) return direct;
+    const namespaced = element.getAttributeNS && element.getAttributeNS(PREVIEW_OFFICE_REL_NS, 'id');
+    if (namespaced) return namespaced;
+    for (const attr of Array.from(element.attributes || [])) {
+      if (attr.localName === 'id' && attr.prefix) return attr.value;
+    }
+    return '';
+  }
+
+  async function previewOfficeRelationships(files, relsPath, baseDir) {
+    const xml = await previewOfficeReadPart(files, relsPath, 'relationships');
+    if (!xml) return new Map();
+    const doc = previewOfficeParseXml(xml, 'relationships');
+    const map = new Map();
+    for (const relationship of previewXmlElements(doc, 'Relationship')) {
+      if (String(relationship.getAttribute('TargetMode') || '').toLowerCase() === 'external') continue;
+      const id = relationship.getAttribute('Id');
+      const target = relationship.getAttribute('Target');
+      if (id && target) map.set(id, previewOfficeResolvePath(baseDir, target));
+    }
+    return map;
+  }
+
+  async function previewOfficeOpenZip(buffer, kind) {
+    let archive;
+    try {
+      archive = await DiskDownloaderPreviewLib.openArchive(new Blob([buffer]), { format: 'zip' });
+    } catch (error) {
+      if (error && (error.code === 'PASSWORD_REQUIRED' || error.code === 'UNSUPPORTED_ENCRYPTION' || /encrypted|password|密码/i.test(String(error.message || '')))) {
+        throw new PreviewError('ENCRYPTED', '这个 Office 文档已加密或受密码保护，当前版本不支持预览加密文档。');
+      }
+      throw new PreviewError('OFFICE_PARSE', '无法读取这个' + getPreviewKindLabel(kind) + '文档。文件可能已损坏，或不是受支持的标准格式。');
+    }
+    try {
+      return await archive.toArray();
+    } catch {
+      throw new PreviewError('OFFICE_PARSE', '无法读取这个' + getPreviewKindLabel(kind) + '文档内部的文件目录。');
+    }
+  }
+
+  // ==========================================================================
+  // Word 文档（.docx）：读取 word/document.xml，显示标题、段落和表格
+  // ==========================================================================
+
+  function previewDocxParagraphText(paragraph) {
+    let text = '';
+    const append = (node) => {
+      for (const child of Array.from(node.children || [])) {
+        const name = child.localName;
+        if (name === 't') text += child.textContent || '';
+        else if (name === 'tab') text += '\t';
+        else if (name === 'br' || name === 'cr') text += '\n';
+        else if (name === 'noBreakHyphen') text += '-';
+        else if (
+          name === 'del' ||
+          name === 'moveFrom' ||
+          name === 'instrText' ||
+          name === 'delText' ||
+          name === 'drawing' ||
+          name === 'pict' ||
+          name === 'object' ||
+          name === 'pPr' ||
+          name === 'rPr' ||
+          name === 'sdtPr' ||
+          name === 'sdtEndPr'
+        ) {
+          continue;
+        } else {
+          append(child);
+        }
+      }
+    };
+    append(paragraph);
+    return text;
+  }
+
+  function previewDocxHeadingLevel(paragraph, headingStyles) {
+    const pPr = previewXmlChild(paragraph, 'pPr');
+    if (!pPr) return 0;
+    const pStyle = previewXmlChild(pPr, 'pStyle');
+    const styleId = previewXmlAttr(pStyle, 'val');
+    if (styleId) {
+      if (headingStyles.has(styleId)) return headingStyles.get(styleId);
+      const match = /^Heading\s*([1-6])$/i.exec(styleId) || /^标题\s*([1-6])$/.exec(styleId);
+      if (match) return Number(match[1]);
+    }
+    const outline = previewXmlChild(pPr, 'outlineLvl');
+    if (outline) {
+      const level = Number(previewXmlAttr(outline, 'val'));
+      if (Number.isInteger(level) && level >= 0 && level <= 5) return level + 1;
+    }
+    return 0;
+  }
+
+  function previewDocxTableText(cell) {
+    const lines = [];
+    const visit = (container) => {
+      for (const child of Array.from(container.children || [])) {
+        if (child.localName === 'p') lines.push(previewDocxParagraphText(child));
+        else if (
+          child.localName === 'tcPr' ||
+          child.localName === 'tblPr' ||
+          child.localName === 'trPr' ||
+          child.localName === 'sdtPr' ||
+          child.localName === 'sectPr'
+        ) {
+          continue;
+        } else if (child.children && child.children.length) {
+          visit(child);
+        }
+      }
+    };
+    visit(cell);
+    return lines.join('\n');
+  }
+
+  async function previewRenderDocx(buffer, view, isCurrent) {
+    const files = await previewOfficeOpenZip(buffer, 'docx');
+    const documentXml = await previewOfficeReadPart(files, 'word/document.xml', 'Word 正文');
+    if (!documentXml) throw new PreviewError('OFFICE_PARSE', '这个 .docx 文件缺少 Word 正文（word/document.xml）。');
+    const headingStyles = new Map();
+    const paragraphStyles = new Map();
+    const stylesXml = await previewOfficeReadPart(files, 'word/styles.xml', 'Word 样式');
+    if (stylesXml) {
+      const stylesDoc = previewOfficeParseXml(stylesXml, 'Word 样式');
+      for (const style of previewXmlElements(stylesDoc, 'style')) {
+        const type = previewXmlAttr(style, 'type');
+        if (type && type !== 'paragraph') continue;
+        const styleId = previewXmlAttr(style, 'styleId');
+        if (!styleId) continue;
+        const name = previewXmlAttr(previewXmlChild(style, 'name'), 'val').trim();
+        paragraphStyles.set(styleId, name);
+        const match = /^(?:heading|标题)\s*([1-6])$/i.exec(name) || /^Heading\s*([1-6])$/i.exec(styleId);
+        if (match) headingStyles.set(styleId, Number(match[1]));
+      }
+    }
+    if (!isCurrent()) return;
+
+    const doc = previewOfficeParseXml(documentXml, 'Word 正文');
+    const body = previewXmlElements(doc, 'body')[0];
+    if (!body) throw new PreviewError('OFFICE_PARSE', '这个 .docx 文件没有可读取的正文结构。');
+    const imageCount = previewXmlElements(doc, 'drawing').length + previewXmlElements(doc, 'pict').length;
+
+    const makeParagraph = (paragraph) => {
+      let text = previewDocxParagraphText(paragraph);
+      const headingLevel = previewDocxHeadingLevel(paragraph, headingStyles);
+      const pPr = previewXmlChild(paragraph, 'pPr');
+      const styleId = previewXmlAttr(previewXmlChild(pPr, 'pStyle'), 'val');
+      const styleName = paragraphStyles.get(styleId) || '';
+      const isListStyle =
+        /^List(?:Bullet|Number)/i.test(styleId) ||
+        /\blist\s*(?:bullet|number)\b/i.test(styleName) ||
+        /项目符号|编号/.test(styleName);
+      const isList = Boolean(pPr && previewXmlChild(pPr, 'numPr')) || isListStyle;
+      if (!text && !isList) return null;
+      if (isList) text = '• ' + text;
+      const element = document.createElement(headingLevel ? 'h' + headingLevel : 'p');
+      if (isList) element.className = 'dd-office-list';
+      element.textContent = text;
+      return element;
+    };
+
+    const makeTable = (tbl) => {
+      const wrapper = createElement('div', 'dd-office-table-wrap');
+      const table = document.createElement('table');
+      table.className = 'dd-office-table';
+      for (const tr of previewXmlChildElements(tbl, 'tr')) {
+        const row = document.createElement('tr');
+        for (const tc of previewXmlChildElements(tr, 'tc')) {
+          const cell = document.createElement('td');
+          cell.textContent = previewDocxTableText(tc);
+          row.append(cell);
+        }
+        table.append(row);
+      }
+      wrapper.append(table);
+      return wrapper;
+    };
+
+    const blocks = [];
+    const visitBlocks = (container) => {
+      for (const child of Array.from(container.children || [])) {
+        if (child.localName === 'p') {
+          const paragraph = makeParagraph(child);
+          if (paragraph) blocks.push(paragraph);
+        } else if (child.localName === 'tbl') {
+          blocks.push(makeTable(child));
+        } else if (
+          child.localName === 'pPr' ||
+          child.localName === 'tblPr' ||
+          child.localName === 'tcPr' ||
+          child.localName === 'sectPr' ||
+          child.localName === 'bookmarkStart' ||
+          child.localName === 'bookmarkEnd' ||
+          child.localName === 'proofErr'
+        ) {
+          continue;
+        } else if (child.children && child.children.length) {
+          visitBlocks(child);
+        }
+      }
+    };
+    visitBlocks(body);
+
+    const fragment = document.createDocumentFragment();
+    fragment.append(createElement('div', 'dd-preview-note', 'Word 文本预览：显示标题、段落和表格，不还原字体、颜色、图片和分页。'));
+    if (imageCount) {
+      fragment.append(createElement('div', 'dd-preview-note', '文档包含 ' + imageCount + ' 个图片或图形对象，当前版本只显示文字和表格。'));
+    }
+    if (blocks.length) {
+      const documentElement = createElement('div', 'dd-office-document');
+      documentElement.append(...blocks);
+      fragment.append(documentElement);
+    } else {
+      fragment.append(createElement('div', 'dd-preview-note', '（文档没有可显示的文字或表格）'));
+    }
+    view.className = 'dd-preview-view dd-office-view';
+    view.replaceChildren(fragment);
+  }
+
+  // ==========================================================================
+  // Excel 工作表（.xlsx）：读取工作簿、共享字符串和单元格
+  // ==========================================================================
+
+  function previewXlsxColumnNumber(letters) {
+    let number = 0;
+    for (const ch of String(letters || '').toUpperCase()) {
+      const code = ch.charCodeAt(0);
+      if (code < 65 || code > 90) break;
+      number = number * 26 + (code - 64);
+    }
+    return number;
+  }
+
+  function previewXlsxColumnLetters(number) {
+    let n = number;
+    let output = '';
+    while (n > 0) {
+      const remainder = (n - 1) % 26;
+      output = String.fromCharCode(65 + remainder) + output;
+      n = Math.floor((n - 1) / 26);
+    }
+    return output;
+  }
+
+  function previewXlsxCellRef(ref) {
+    const match = /^([A-Z]+)(\d+)$/i.exec(String(ref || ''));
+    if (!match) return null;
+    return { col: previewXlsxColumnNumber(match[1]), row: Number(match[2]) };
+  }
+
+  function previewXlsxIsDateFormat(code) {
+    const stripped = String(code || '')
+      .replace(/"[^"]*"/g, '')
+      .replace(/\\./g, '')
+      .replace(/\[[^\]]*\]/g, '');
+    return /[ymdhis]/i.test(stripped);
+  }
+
+  function previewXlsxFormatSerial(serial, date1904) {
+    const value = Number(serial);
+    if (!Number.isFinite(value)) return String(serial);
+    let epoch;
+    if (date1904) epoch = Date.UTC(1904, 0, 1);
+    else if (value < 60) epoch = Date.UTC(1899, 11, 31);
+    else epoch = Date.UTC(1899, 11, 30);
+    const date = new Date(epoch + Math.round(value * 86400000));
+    if (Number.isNaN(date.getTime())) return String(serial);
+    const pad = (part) => String(part).padStart(2, '0');
+    let output = date.getUTCFullYear() + '-' + pad(date.getUTCMonth() + 1) + '-' + pad(date.getUTCDate());
+    const hasTime = Math.abs(value - Math.floor(value)) > 1e-9;
+    if (hasTime) output += ' ' + pad(date.getUTCHours()) + ':' + pad(date.getUTCMinutes()) + ':' + pad(date.getUTCSeconds());
+    return output;
+  }
+
+  async function previewXlsxDateFormats(files) {
+    const xml = await previewOfficeReadPart(files, 'xl/styles.xml', 'Excel 样式');
+    if (!xml) return [];
+    const doc = previewOfficeParseXml(xml, 'Excel 样式');
+    const customFormats = new Map();
+    for (const numFmt of previewXmlElements(doc, 'numFmt')) {
+      const id = Number(numFmt.getAttribute('numFmtId'));
+      if (Number.isFinite(id)) customFormats.set(id, numFmt.getAttribute('formatCode') || '');
+    }
+    const xfs = previewXmlElements(doc, 'cellXfs')[0];
+    if (!xfs) return [];
+    return previewXmlChildElements(xfs, 'xf').map((xf) => {
+      const id = Number(xf.getAttribute('numFmtId') || 0);
+      if (customFormats.has(id)) return previewXlsxIsDateFormat(customFormats.get(id));
+      return (
+        (id >= 14 && id <= 22) ||
+        (id >= 27 && id <= 36) ||
+        (id >= 45 && id <= 47) ||
+        (id >= 50 && id <= 58)
+      );
+    });
+  }
+
+  async function previewXlsxSharedStrings(files) {
+    const xml = await previewOfficeReadPart(files, 'xl/sharedStrings.xml', 'Excel 共享字符串');
+    if (!xml) return [];
+    const doc = previewOfficeParseXml(xml, 'Excel 共享字符串');
+    return previewXmlElements(doc, 'si').map((item) =>
+      previewXmlElements(item, 't')
+        .map((node) => node.textContent || '')
+        .join('')
+    );
+  }
+
+  async function previewXlsxWorkbook(files) {
+    const xml = await previewOfficeReadPart(files, 'xl/workbook.xml', 'Excel 工作簿');
+    if (!xml) throw new PreviewError('OFFICE_PARSE', '这个 .xlsx 文件缺少工作簿信息（xl/workbook.xml）。');
+    const doc = previewOfficeParseXml(xml, 'Excel 工作簿');
+    const rels = await previewOfficeRelationships(files, 'xl/_rels/workbook.xml.rels', 'xl');
+    const workbookPr = previewXmlElements(doc, 'workbookPr')[0];
+    const date1904 = Boolean(workbookPr && /^(1|true)$/i.test(workbookPr.getAttribute('date1904') || ''));
+    const sheets = [];
+    for (const sheet of previewXmlElements(doc, 'sheet')) {
+      const name = sheet.getAttribute('name') || '工作表 ' + (sheets.length + 1);
+      const relId = previewOfficeRelId(sheet);
+      let path = relId && rels.has(relId) ? rels.get(relId) : '';
+      if (!path) path = 'xl/worksheets/sheet' + (sheets.length + 1) + '.xml';
+      sheets.push({ name, path });
+    }
+    return { sheets, date1904 };
+  }
+
+  function previewXlsxCellValue(cell, sharedStrings, dateFormats, date1904) {
+    const type = cell.getAttribute('t') || '';
+    const styleIndex = Number(cell.getAttribute('s') || -1);
+    const valueNode = previewXmlChild(cell, 'v');
+    const raw = valueNode ? valueNode.textContent || '' : '';
+    if (type === 'inlineStr') {
+      const inline = previewXmlChild(cell, 'is');
+      return inline
+        ? previewXmlElements(inline, 't')
+            .map((node) => node.textContent || '')
+            .join('')
+        : raw;
+    }
+    if (type === 's') {
+      const index = Number(raw);
+      return Number.isInteger(index) && index >= 0 && index < sharedStrings.length ? sharedStrings[index] : '';
+    }
+    if (type === 'b') return raw === '1' ? 'TRUE' : raw === '0' ? 'FALSE' : raw;
+    if (type === 'e' || type === 'str' || type === 'd') return raw;
+    if (raw !== '' && Number.isFinite(Number(raw)) && styleIndex >= 0 && dateFormats[styleIndex]) {
+      return previewXlsxFormatSerial(Number(raw), date1904);
+    }
+    if (!valueNode) {
+      const formula = previewXmlChild(cell, 'f');
+      if (formula && formula.textContent) return '=' + formula.textContent;
+    }
+    return raw;
+  }
+
+  async function previewXlsxSheetData(files, sheet, sharedStrings, dateFormats, date1904) {
+    const xml = await previewOfficeReadPart(files, sheet.path, '工作表“' + sheet.name + '”');
+    if (!xml) throw new PreviewError('OFFICE_PARSE', '找不到工作表“' + sheet.name + '”的内容。');
+    const doc = previewOfficeParseXml(xml, '工作表“' + sheet.name + '”');
+    const sheetData = previewXmlElements(doc, 'sheetData')[0];
+    const rows = new Map();
+    let maxRow = 0;
+    let maxCol = 0;
+    let truncated = false;
+    if (!sheetData) return { rows, maxRow, maxCol, truncated };
+    let rowIndex = 0;
+    for (const rowElement of previewXmlChildElements(sheetData, 'row')) {
+      rowIndex = Number(rowElement.getAttribute('r')) || rowIndex + 1;
+      if (rowIndex > PREVIEW_LIMITS.officeSheetRows) {
+        truncated = true;
+        continue;
+      }
+      let colIndex = 0;
+      const cells = new Map();
+      for (const cellElement of previewXmlChildElements(rowElement, 'c')) {
+        const position = previewXlsxCellRef(cellElement.getAttribute('r') || '');
+        colIndex = position ? position.col : colIndex + 1;
+        if (colIndex > PREVIEW_LIMITS.officeSheetCols) {
+          truncated = true;
+          continue;
+        }
+        const value = previewXlsxCellValue(cellElement, sharedStrings, dateFormats, date1904);
+        if (value !== '' && value !== null && value !== undefined) {
+          cells.set(colIndex, String(value));
+          maxCol = Math.max(maxCol, colIndex);
+          maxRow = Math.max(maxRow, rowIndex);
+        }
+      }
+      if (cells.size) rows.set(rowIndex, cells);
+    }
+    return { rows, maxRow, maxCol, truncated };
+  }
+
+  function previewXlsxRenderTable(host, status, data) {
+    status.textContent = data.truncated
+      ? '表格较大，仅显示前 ' + PREVIEW_LIMITS.officeSheetRows + ' 行、前 ' + PREVIEW_LIMITS.officeSheetCols + ' 列内的内容。'
+      : '';
+    if (!data.rows.size) {
+      host.replaceChildren(createElement('div', 'dd-preview-list-empty', '这个工作表没有可显示的数据。'));
+      return;
+    }
+    const wrapper = createElement('div', 'dd-xlsx-table-wrap');
+    const table = document.createElement('table');
+    table.className = 'dd-xlsx-table';
+    const head = document.createElement('thead');
+    const headRow = document.createElement('tr');
+    headRow.append(createElement('th', 'dd-xlsx-rowhead', ''));
+    for (let col = 1; col <= data.maxCol; col += 1) {
+      headRow.append(createElement('th', '', previewXlsxColumnLetters(col)));
+    }
+    head.append(headRow);
+    table.append(head);
+    const tbody = document.createElement('tbody');
+    for (const rowIndex of Array.from(data.rows.keys()).sort((a, b) => a - b)) {
+      const tr = document.createElement('tr');
+      tr.append(createElement('th', 'dd-xlsx-rowhead', String(rowIndex)));
+      const cells = data.rows.get(rowIndex);
+      for (let col = 1; col <= data.maxCol; col += 1) {
+        tr.append(createElement('td', '', cells.get(col) || ''));
+      }
+      tbody.append(tr);
+    }
+    table.append(tbody);
+    wrapper.append(table);
+    host.replaceChildren(wrapper);
+  }
+
+  async function previewRenderXlsx(buffer, view, isCurrent) {
+    const files = await previewOfficeOpenZip(buffer, 'xlsx');
+    const workbook = await previewXlsxWorkbook(files);
+    if (!workbook.sheets.length) throw new PreviewError('OFFICE_PARSE', '这个 .xlsx 文件没有工作表。');
+    const sharedStrings = await previewXlsxSharedStrings(files);
+    const dateFormats = await previewXlsxDateFormats(files);
+    if (!isCurrent()) return;
+
+    view.className = 'dd-preview-view dd-office-view';
+    const note = createElement('div', 'dd-preview-note', 'Excel 表格预览：显示工作表中的单元格内容，不还原图表、图片和复杂样式。');
+    const tabs = createElement('div', 'dd-xlsx-tabs');
+    tabs.setAttribute('role', 'tablist');
+    tabs.setAttribute('aria-label', 'Excel 工作表');
+    const status = createElement('div', 'dd-xlsx-sheet-status');
+    const host = createElement('div', 'dd-office-sheet');
+    view.replaceChildren(note, tabs, status, host);
+
+    const cachedSheets = new Map();
+    let renderSequence = 0;
+    let activeIndex = -1;
+    const buttons = workbook.sheets.map((sheet, index) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'dd-xlsx-tab';
+      button.textContent = sheet.name;
+      button.setAttribute('role', 'tab');
+      button.dataset.sheetIndex = String(index);
+      button.addEventListener('click', () => {
+        showSheet(index).catch((error) => {
+          if (!isCurrent()) return;
+          const info = describePreviewError(error);
+          previewShowEntryFailure(info.title, info.message);
+        });
+      });
+      tabs.append(button);
+      return button;
+    });
+
+    async function showSheet(index) {
+      if (!isCurrent()) return;
+      activeIndex = index;
+      renderSequence += 1;
+      const sequence = renderSequence;
+      buttons.forEach((button, buttonIndex) => {
+        const active = buttonIndex === index;
+        button.classList.toggle('is-active', active);
+        button.setAttribute('aria-selected', String(active));
+      });
+      status.textContent = '';
+      host.replaceChildren(createElement('div', 'dd-preview-list-empty', '正在读取工作表“' + workbook.sheets[index].name + '”…'));
+      let data = cachedSheets.get(index);
+      if (!data) {
+        data = await previewXlsxSheetData(files, workbook.sheets[index], sharedStrings, dateFormats, workbook.date1904);
+        cachedSheets.set(index, data);
+      }
+      if (!isCurrent() || sequence !== renderSequence || index !== activeIndex) return;
+      previewXlsxRenderTable(host, status, data);
+    }
+
+    await showSheet(0);
+  }
+
+  // ==========================================================================
+  // PowerPoint 演示文稿（.pptx）：按顺序提取每张幻灯片中的文字
+  // ==========================================================================
+
+  function previewPptxParagraphText(paragraph) {
+    let text = '';
+    const append = (node) => {
+      for (const child of Array.from(node.children || [])) {
+        const name = child.localName;
+        if (name === 't') text += child.textContent || '';
+        else if (name === 'br') text += '\n';
+        else if (name === 'tab') text += '\t';
+        else if (name === 'pPr' || name === 'rPr' || name === 'endParaRPr') continue;
+        else if (child.children && child.children.length) append(child);
+      }
+    };
+    append(paragraph);
+    const pPr = previewXmlChild(paragraph, 'pPr');
+    const hasBullet = Boolean(pPr && (previewXmlChild(pPr, 'buChar') || previewXmlChild(pPr, 'buAutoNum')));
+    return hasBullet && text ? '• ' + text : text;
+  }
+
+  async function previewRenderPptx(buffer, view, isCurrent) {
+    const files = await previewOfficeOpenZip(buffer, 'pptx');
+    const presentationXml = await previewOfficeReadPart(files, 'ppt/presentation.xml', 'PowerPoint 演示文稿');
+    if (!presentationXml) throw new PreviewError('OFFICE_PARSE', '这个 .pptx 文件缺少演示文稿信息（ppt/presentation.xml）。');
+    const presentationDoc = previewOfficeParseXml(presentationXml, 'PowerPoint 演示文稿');
+    const rels = await previewOfficeRelationships(files, 'ppt/_rels/presentation.xml.rels', 'ppt');
+    const slidePaths = [];
+    for (const slideId of previewXmlElements(presentationDoc, 'sldId')) {
+      const relId = previewOfficeRelId(slideId);
+      if (relId && rels.has(relId)) slidePaths.push(rels.get(relId));
+    }
+    if (!slidePaths.length) throw new PreviewError('OFFICE_PARSE', '这个 .pptx 文件没有找到幻灯片内容。');
+    const totalSlides = slidePaths.length;
+    const renderPaths = slidePaths.slice(0, PREVIEW_LIMITS.officeSlides);
+    const fragment = document.createDocumentFragment();
+    fragment.append(createElement('div', 'dd-preview-note', 'PowerPoint 文字预览：按顺序显示每张幻灯片中的文字，不还原图片、图表和动画。'));
+    for (let index = 0; index < renderPaths.length; index += 1) {
+      const xml = await previewOfficeReadPart(files, renderPaths[index], '第 ' + (index + 1) + ' 张幻灯片');
+      if (!isCurrent()) return;
+      if (!xml) continue;
+      const slideDoc = previewOfficeParseXml(xml, '第 ' + (index + 1) + ' 张幻灯片');
+      const slide = createElement('section', 'dd-office-slide');
+      slide.append(createElement('div', 'dd-office-slide-title', '幻灯片 ' + (index + 1)));
+      let hasText = false;
+      for (const paragraph of previewXmlElements(slideDoc, 'p')) {
+        const text = previewPptxParagraphText(paragraph);
+        if (!text.trim()) continue;
+        hasText = true;
+        slide.append(createElement('p', '', text));
+      }
+      if (!hasText) slide.append(createElement('div', 'dd-office-slide-empty', '此页没有可显示的文字。'));
+      fragment.append(slide);
+    }
+    if (totalSlides > renderPaths.length) {
+      fragment.append(createElement('div', 'dd-preview-note', '演示文稿共有 ' + totalSlides + ' 张幻灯片，当前仅预览前 ' + renderPaths.length + ' 张。'));
+    }
+    view.className = 'dd-preview-view dd-office-view';
+    view.replaceChildren(fragment);
+  }
+
+  async function previewRenderOffice(kind, buffer, isCurrent) {
+    const view = ui.refs.previewView;
+    try {
+      if (kind === 'docx') await previewRenderDocx(buffer, view, isCurrent);
+      else if (kind === 'xlsx') await previewRenderXlsx(buffer, view, isCurrent);
+      else if (kind === 'pptx') await previewRenderPptx(buffer, view, isCurrent);
+      else throw new PreviewError('UNSUPPORTED_FORMAT', '当前版本不支持预览这个 Office 文档类型。');
+      if (!isCurrent()) return;
+    } catch (error) {
+      if (error instanceof PreviewError) throw error;
+      throw new PreviewError('OFFICE_PARSE', '无法解析这个' + getPreviewKindLabel(kind) + '文档。文件可能已损坏，或不是受支持的标准格式。');
+    }
+  }
+
   async function previewSelectEntry(entryIndex) {
     if (!ui || !preview.open || !preview.session) return;
     const entry = preview.entries[entryIndex];
@@ -4470,8 +5209,16 @@ lzma1/lib/index.js:
     const kind = getPreviewFileKind(entry.name);
     const mime = getPreviewMime(entry.name);
     previewSetFileHead(entry.name, formatBytes(entry.size) + ' · ' + getPreviewKindLabel(kind) + (kind === 'text' ? '（按文本预览）' : ''));
-    previewShowLoading('正在读取文件内容…');
     const isCurrent = () => preview.open && entryToken === preview.entryToken && openToken === preview.token;
+    if (kind === 'unsupported') {
+      previewSetFileHead(entry.name, formatBytes(entry.size) + ' · 不支持预览此格式');
+      previewShowEntryFailure(
+        '不支持预览此格式',
+        '当前版本仅支持常见图片、音频、视频、PDF、Word（.docx）、Excel（.xlsx）、PowerPoint（.pptx）和常见文本/代码文件。'
+      );
+      return;
+    }
+    previewShowLoading('正在读取文件内容…');
     try {
       previewAssertEnvironment();
       if (entry.encrypted) throw new PreviewError('ENCRYPTED', '这个文件已加密。');
@@ -4483,7 +5230,7 @@ lzma1/lib/index.js:
           if (entry.size > PREVIEW_LIMITS.rarTextSourceBytes) {
             throw new PreviewError(
               'TOO_LARGE',
-              '这个文本或未知格式文件较大（' + formatBytes(entry.size) + '）。RAR 读取文本需要完整解压该文件，当前版本对 RAR 内文本文件的上限是 ' +
+              '这个文本文件较大（' + formatBytes(entry.size) + '）。RAR 读取文本需要完整解压该文件，当前版本对 RAR 内文本文件的上限是 ' +
                 formatBytes(PREVIEW_LIMITS.rarTextSourceBytes) + '。'
             );
           }
@@ -4509,6 +5256,22 @@ lzma1/lib/index.js:
         if (text.length) nodes.push(createElement('pre', 'dd-preview-text', text));
         else nodes.push(createElement('div', 'dd-preview-note', '（文件为空）'));
         view.replaceChildren(...nodes);
+        return;
+      }
+
+      if (kind === 'docx' || kind === 'xlsx' || kind === 'pptx') {
+        if (entry.size > PREVIEW_LIMITS.officeBytes) {
+          throw new PreviewError(
+            'TOO_LARGE',
+            '这个' + getPreviewKindLabel(kind) + '文件大小 ' + formatBytes(entry.size) + '，超过了预览上限 ' +
+              formatBytes(PREVIEW_LIMITS.officeBytes) + '。当前版本暂不预览。'
+          );
+        }
+        previewShowLoading('正在解析' + getPreviewKindLabel(kind) + '…');
+        const buffer = await entry.native.arrayBuffer();
+        if (!isCurrent()) return;
+        await previewRenderOffice(kind, buffer, isCurrent);
+        if (!isCurrent()) return;
         return;
       }
 
@@ -4712,7 +5475,7 @@ lzma1/lib/index.js:
       previewRenderWindow();
       previewShowEmpty(
         '选择一个文件开始预览',
-        '左侧显示压缩包目录。点击文件夹可逐层展开或折叠，点击文件即可查看内容；未知格式会按文本显示，可能出现乱码。'
+        '左侧显示压缩包目录。点击文件夹可逐层展开或折叠，点击文件即可查看内容；不支持的格式会直接提示。'
       );
     } catch (error) {
       if (token !== preview.token) return;
