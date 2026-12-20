@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网盘下载助手（DiskDownloader）
 // @namespace    disk-downloader
-// @version      1.1.0
+// @version      1.1.1
 // @description  在百度网盘 / 夸克网盘分享页解析文件、在线预览 ZIP/RAR/7z 压缩包，并生成交给 Gopeed、cURL、aria2 的下载任务
 // @author       DiskDownloader
 // @match        https://pan.baidu.com/s/*
@@ -42,7 +42,7 @@
   // ==========================================================================
 
   const APP_NAME = '网盘下载助手';
-  const APP_VERSION = '1.1.0';
+  const APP_VERSION = '1.1.1';
 
   // 夸克换链接口要求客户端 UA。
   const QUARK_CLIENT_UA =
@@ -2477,6 +2477,9 @@ lzma1/lib/index.js:
     .dd-preview-row.is-active { background: var(--accent-soft); color: var(--accent); }
     .dd-preview-row:disabled { cursor: default; color: var(--muted); }
     .dd-preview-row .dd-type-icon { width: 16px; height: 16px; }
+    .dd-preview-chevron { width: 14px; height: 14px; flex: 0 0 auto; color: var(--muted); }
+    .dd-preview-chevron-spacer { display: inline-block; width: 14px; height: 14px; flex: 0 0 auto; }
+    .dd-preview-row.is-folder:not(:disabled) .dd-preview-row-name { font-weight: 600; }
     .dd-preview-row-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 auto; }
     .dd-preview-row-size { flex: 0 0 auto; color: var(--muted); font-size: 10.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
     .dd-preview-row.is-active .dd-preview-row-size { color: inherit; opacity: .8; }
@@ -3665,7 +3668,11 @@ lzma1/lib/index.js:
     entryToken: 0,
     session: null,
     entries: [],
-    filtered: [],
+    treeRoot: null,
+    treeNodes: new Map(),
+    leafNodes: [],
+    rows: [],
+    expanded: new Set(),
     selectedIndex: -1,
     objectUrls: new Set(),
     renderScheduled: false
@@ -3758,7 +3765,11 @@ lzma1/lib/index.js:
     preview.session = null;
     previewDisposeSession(session);
     preview.entries = [];
-    preview.filtered = [];
+    preview.treeRoot = null;
+    preview.treeNodes.clear();
+    preview.leafNodes = [];
+    preview.rows = [];
+    preview.expanded.clear();
     preview.selectedIndex = -1;
     previewRevokeObjectUrls();
   }
@@ -4247,6 +4258,81 @@ lzma1/lib/index.js:
     ui.refs.previewSubtitle.textContent = files + ' 个文件' + (folders ? ' · ' + folders + ' 个文件夹' : '');
   }
 
+  function previewSplitPath(name) {
+    return String(name ?? '').split(/[\\/]+/).filter(Boolean);
+  }
+
+  function previewBuildTree(entries) {
+    const root = { id: 'root', type: 'root', path: '', children: [] };
+    const nodes = new Map();
+    const leafNodes = [];
+    const findOrCreateFolder = (parent, segment, path) => {
+      const id = 'dir:' + path;
+      let node = nodes.get(id);
+      if (!node) {
+        node = { id, type: 'folder', name: segment, path, children: [], explicitEntry: null };
+        nodes.set(id, node);
+        parent.children.push(node);
+      }
+      return node;
+    };
+    for (const entry of entries) {
+      let segments = previewSplitPath(entry.name);
+      if (entry.isDir) {
+        if (!segments.length) continue;
+        let parent = root;
+        let path = '';
+        for (const segment of segments) {
+          path = path ? path + '/' + segment : segment;
+          parent = findOrCreateFolder(parent, segment, path);
+        }
+        parent.explicitEntry = entry;
+        continue;
+      }
+      if (!segments.length) segments = [entry.name || '(未命名文件)'];
+      let parent = root;
+      let path = '';
+      for (let index = 0; index < segments.length - 1; index += 1) {
+        path = path ? path + '/' + segments[index] : segments[index];
+        parent = findOrCreateFolder(parent, segments[index], path);
+      }
+      const leafName = segments[segments.length - 1];
+      const leafPath = path ? path + '/' + leafName : leafName;
+      const leaf = {
+        id: 'file:' + entry.index,
+        type: 'file',
+        name: leafName,
+        path: leafPath,
+        entry,
+        entryIndex: entry.index
+      };
+      nodes.set(leaf.id, leaf);
+      leafNodes.push(leaf);
+      parent.children.push(leaf);
+    }
+    return { root, nodes, leafNodes };
+  }
+
+  function previewRebuildRows() {
+    const query = String(ui.refs.previewSearch.value || '').trim().toLowerCase();
+    const rows = [];
+    if (query) {
+      // 搜索时显示匹配文件的完整路径，不受当前文件夹折叠状态影响。
+      for (const leaf of preview.leafNodes) {
+        if (leaf.path.toLowerCase().includes(query)) rows.push({ node: leaf, depth: 0, label: leaf.path });
+      }
+    } else if (preview.treeRoot) {
+      const walk = (parent, depth) => {
+        for (const child of parent.children) {
+          rows.push({ node: child, depth, label: child.name });
+          if (child.type === 'folder' && preview.expanded.has(child.id)) walk(child, depth + 1);
+        }
+      };
+      walk(preview.treeRoot, 0);
+    }
+    preview.rows = rows;
+  }
+
   function previewUpdateCount() {
     if (!ui) return;
     const total = preview.entries.length;
@@ -4255,48 +4341,72 @@ lzma1/lib/index.js:
       return;
     }
     const query = String(ui.refs.previewSearch.value || '').trim();
-    ui.refs.previewCount.textContent = query ? '匹配 ' + preview.filtered.length + ' / ' + total : '共 ' + total + ' 项';
+    ui.refs.previewCount.textContent = query ? '匹配 ' + preview.rows.length + ' / ' + total : '共 ' + total + ' 项';
   }
 
-  function createPreviewRow(entry, entryIndex, position) {
+  function createPreviewRow(descriptor, position) {
+    const node = descriptor.node;
+    const isFolder = node.type === 'folder';
     const row = document.createElement('button');
     row.type = 'button';
-    row.className = 'dd-preview-row' + (preview.selectedIndex === entryIndex ? ' is-active' : '');
+    row.className =
+      'dd-preview-row' +
+      (isFolder ? ' is-folder' : '') +
+      (!isFolder && preview.selectedIndex === node.entryIndex ? ' is-active' : '');
     row.style.top = (position * PREVIEW_LIMITS.rowHeight) + 'px';
-    row.dataset.entryIndex = String(entryIndex);
-    row.title = entry.name;
-    if (entry.isDir) {
-      row.disabled = true;
-      row.setAttribute('aria-label', entry.name + '，文件夹');
-    } else {
-      row.setAttribute('aria-label', entry.name + '，' + formatBytes(entry.size) + '，点击预览');
+    row.style.paddingLeft = (8 + descriptor.depth * 16) + 'px';
+    row.dataset.nodeId = node.id;
+    row.title = node.path;
+    if (isFolder) {
+      const expanded = preview.expanded.has(node.id);
+      const hasChildren = node.children.length > 0;
+      if (!hasChildren) {
+        row.disabled = true;
+        row.setAttribute('aria-label', node.path + '，空文件夹');
+        row.append(createElement('span', 'dd-preview-chevron-spacer'));
+        row.append(iconElement('folder', 'dd-type-icon dd-folder'));
+        row.append(createElement('span', 'dd-preview-row-name', descriptor.label));
+        row.append(createElement('span', 'dd-preview-row-size', '空文件夹'));
+        return row;
+      }
+      row.setAttribute('aria-expanded', String(expanded));
+      row.setAttribute('aria-label', node.path + '，文件夹，' + (expanded ? '已展开，点击折叠' : '已折叠，点击展开'));
+      row.append(iconElement(expanded ? 'chevronDown' : 'chevronRight', 'dd-preview-chevron'));
+      row.append(iconElement('folder', 'dd-type-icon dd-folder'));
+      row.append(createElement('span', 'dd-preview-row-name', descriptor.label));
+      row.append(createElement('span', 'dd-preview-row-size', '文件夹'));
+      return row;
     }
-    row.append(iconElement(entry.isDir ? 'folder' : 'file', 'dd-type-icon' + (entry.isDir ? ' dd-folder' : '')));
-    row.append(createElement('span', 'dd-preview-row-name', entry.name));
-    row.append(createElement('span', 'dd-preview-row-size', entry.isDir ? '文件夹' : formatBytes(entry.size)));
+    row.dataset.entryIndex = String(node.entryIndex);
+    row.setAttribute('aria-label', node.path + '，' + formatBytes(node.entry.size) + '，点击预览');
+    row.append(createElement('span', 'dd-preview-chevron-spacer'));
+    row.append(iconElement('file', 'dd-type-icon'));
+    row.append(createElement('span', 'dd-preview-row-name', descriptor.label));
+    row.append(createElement('span', 'dd-preview-row-size', formatBytes(node.entry.size)));
     return row;
   }
 
   function previewRenderWindow() {
     if (!ui || !preview.open) return;
     const rows = ui.refs.previewRows;
-    const filtered = preview.filtered;
-    if (!filtered.length) {
+    const visibleRows = preview.rows;
+    if (!visibleRows.length) {
       rows.style.height = 'auto';
-      rows.replaceChildren(createElement('div', 'dd-preview-list-empty', preview.entries.length ? '没有匹配的文件' : ''));
+      const query = String(ui.refs.previewSearch.value || '').trim();
+      const message = query ? '没有匹配的文件' : (preview.entries.length ? '没有可显示的文件' : '压缩包为空');
+      rows.replaceChildren(createElement('div', 'dd-preview-list-empty', message));
       return;
     }
     const rowHeight = PREVIEW_LIMITS.rowHeight;
-    rows.style.height = (filtered.length * rowHeight) + 'px';
+    rows.style.height = (visibleRows.length * rowHeight) + 'px';
     const list = ui.refs.previewList;
     const viewportHeight = list.clientHeight || 500;
     const scrollTop = Math.max(0, list.scrollTop || 0);
     const start = Math.max(0, Math.floor(scrollTop / rowHeight) - PREVIEW_LIMITS.overscanRows);
-    const end = Math.min(filtered.length, Math.ceil((scrollTop + viewportHeight) / rowHeight) + PREVIEW_LIMITS.overscanRows);
+    const end = Math.min(visibleRows.length, Math.ceil((scrollTop + viewportHeight) / rowHeight) + PREVIEW_LIMITS.overscanRows);
     const fragment = document.createDocumentFragment();
     for (let position = start; position < end; position += 1) {
-      const entryIndex = filtered[position];
-      fragment.append(createPreviewRow(preview.entries[entryIndex], entryIndex, position));
+      fragment.append(createPreviewRow(visibleRows[position], position));
     }
     rows.replaceChildren(fragment);
   }
@@ -4314,11 +4424,7 @@ lzma1/lib/index.js:
 
   function handlePreviewSearch() {
     if (!ui || !preview.session) return;
-    const query = String(ui.refs.previewSearch.value || '').trim().toLowerCase();
-    preview.filtered = [];
-    for (let index = 0; index < preview.entries.length; index += 1) {
-      if (!query || preview.entries[index].name.toLowerCase().includes(query)) preview.filtered.push(index);
-    }
+    previewRebuildRows();
     ui.refs.previewList.scrollTop = 0;
     previewUpdateCount();
     previewRenderWindow();
@@ -4327,9 +4433,17 @@ lzma1/lib/index.js:
   function handlePreviewListClick(event) {
     const row = event.target && event.target.closest ? event.target.closest('.dd-preview-row') : null;
     if (!row || row.disabled) return;
-    const entryIndex = Number(row.dataset.entryIndex);
-    if (!Number.isInteger(entryIndex) || entryIndex < 0 || entryIndex >= preview.entries.length) return;
-    previewSelectEntry(entryIndex);
+    const node = preview.treeNodes.get(String(row.dataset.nodeId || ''));
+    if (!node) return;
+    if (node.type === 'folder') {
+      if (!node.children.length) return;
+      if (preview.expanded.has(node.id)) preview.expanded.delete(node.id);
+      else preview.expanded.add(node.id);
+      previewRebuildRows();
+      previewRenderWindow();
+      return;
+    }
+    if (node.type === 'file') previewSelectEntry(node.entryIndex);
   }
 
   function previewCanPlayMime(tag, mime) {
@@ -4583,15 +4697,21 @@ lzma1/lib/index.js:
       }
       preview.session = session;
       preview.entries = session.entries;
-      preview.filtered = session.entries.map((item, index) => index);
+      const tree = previewBuildTree(session.entries);
+      preview.treeRoot = tree.root;
+      preview.treeNodes = tree.nodes;
+      preview.leafNodes = tree.leafNodes;
+      preview.expanded = new Set();
+      preview.rows = [];
       preview.selectedIndex = -1;
       ui.refs.previewSearch.disabled = false;
       previewUpdateLoadedHeader(session);
+      previewRebuildRows();
       previewUpdateCount();
       previewRenderWindow();
       previewShowEmpty(
         '选择一个文件开始预览',
-        '左侧列出了压缩包中的全部条目。点击任意文件即可查看内容；未知格式会按文本显示，可能出现乱码。'
+        '左侧显示压缩包目录。点击文件夹可逐层展开或折叠，点击文件即可查看内容；未知格式会按文本显示，可能出现乱码。'
       );
     } catch (error) {
       if (token !== preview.token) return;

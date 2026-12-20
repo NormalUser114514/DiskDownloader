@@ -219,6 +219,28 @@ function previewText(window) {
   return shadow(window).querySelector('[data-role="preview-view"]').textContent;
 }
 
+async function expandPreviewFolder(window, folderPath) {
+  await waitFor(() => Boolean(previewRow(window, folderPath)), 'folder row ' + folderPath);
+  const current = previewRow(window, folderPath);
+  if (current.getAttribute('aria-expanded') === 'false') {
+    current.click();
+    await waitFor(
+      () => previewRow(window, folderPath) && previewRow(window, folderPath).getAttribute('aria-expanded') === 'true',
+      'folder expanded ' + folderPath
+    );
+  }
+  return previewRow(window, folderPath);
+}
+
+async function clickPreviewFile(window, fullPath) {
+  const parts = fullPath.split('/');
+  for (let index = 1; index < parts.length; index += 1) {
+    await expandPreviewFolder(window, parts.slice(0, index).join('/'));
+  }
+  await waitFor(() => Boolean(previewRow(window, fullPath)), 'file row ' + fullPath);
+  previewRow(window, fullPath).click();
+}
+
 test('preview helpers classify common media and treat unknown files as text', () => {
   assert.equal(core.getPreviewFileKind('movie.MP4'), 'video');
   assert.equal(core.getPreviewFileKind('picture.JPG'), 'image');
@@ -259,40 +281,43 @@ test('ZIP preview: auto-resolve, list all entries, text fallback, image/video an
   assert.equal(root.querySelector('[data-role="preview-count"]').textContent, '共 9 项');
   assert.deepEqual(
     Array.from(root.querySelectorAll('.dd-preview-row-name')).map((item) => item.textContent),
-    ['docs/hello.txt', '资料/说明.txt', 'src/main.cpp', 'data/raw.dat', 'pics/pixel.png', 'movies/tiny.mp4', 'empty.txt', 'logs/big.txt', 'folder/']
+    ['docs', '资料', 'src', 'data', 'pics', 'movies', 'empty.txt', 'logs', 'folder']
   );
+  assert.equal(previewRow(window, 'docs').getAttribute('aria-expanded'), 'false');
+  assert.equal(previewRow(window, 'docs/hello.txt'), undefined, 'collapsed folder children should not be rendered');
+  assert.equal(previewRow(window, 'folder').disabled, true, 'empty folder should be visible but not expandable');
   assert.equal(fileRow.querySelector('[data-action="preview"]').textContent, '预览');
   assert.ok(fileRow.querySelector('[data-action="gopeed"]'), 'opening preview should resolve the archive link');
   assert.ok(calls.api.some((call) => call.url.includes('/file/download')), 'single-file link resolution should be called');
   assert.ok(calls.range.length >= 2, 'Range requests should be issued');
   assert.equal(calls.range[0].headers.Range, 'bytes=0-0');
 
-  previewRow(window, 'docs/hello.txt').click();
+  await clickPreviewFile(window, 'docs/hello.txt');
   await waitFor(() => root.querySelector('.dd-preview-text')?.textContent === '你好，DiskDownloader!\nLine two.\n', 'Chinese text preview');
   assert.equal(root.querySelector('[data-role="preview-file-name"]').textContent, 'docs/hello.txt');
 
-  previewRow(window, '资料/说明.txt').click();
+  await clickPreviewFile(window, '资料/说明.txt');
   await waitFor(() => root.querySelector('.dd-preview-text')?.textContent.includes('中文文件名和内容测试'), 'Chinese path preview');
 
-  previewRow(window, 'src/main.cpp').click();
+  await clickPreviewFile(window, 'src/main.cpp');
   await waitFor(() => root.querySelector('.dd-preview-text')?.textContent.includes('#include <iostream>'), 'C++ text preview');
 
-  previewRow(window, 'data/raw.dat').click();
+  await clickPreviewFile(window, 'data/raw.dat');
   await waitFor(() => Boolean(root.querySelector('.dd-preview-text')) && !root.querySelector('.dd-spinner'), 'unknown binary treated as text');
   assert.ok(root.querySelector('.dd-preview-text').textContent.length > 0);
   assert.match(root.querySelector('[data-role="preview-file-meta"]').textContent, /按文本预览/);
 
-  previewRow(window, 'logs/big.txt').click();
+  await clickPreviewFile(window, 'logs/big.txt');
   await waitFor(() => Boolean(root.querySelector('.dd-preview-note')), 'large text truncation notice');
   assert.match(root.querySelector('.dd-preview-note').textContent, /仅预览前/);
   assert.equal(root.querySelector('.dd-preview-text').textContent.length, 1024 * 1024);
 
-  previewRow(window, 'pics/pixel.png').click();
+  await clickPreviewFile(window, 'pics/pixel.png');
   await waitFor(() => Boolean(root.querySelector('img.dd-preview-media')), 'image element');
   assert.match(root.querySelector('img.dd-preview-media').getAttribute('src'), /^blob:/);
   assert.equal(root.querySelector('img.dd-preview-media').alt, 'pics/pixel.png');
 
-  previewRow(window, 'movies/tiny.mp4').click();
+  await clickPreviewFile(window, 'movies/tiny.mp4');
   await waitFor(() => Boolean(root.querySelector('video.dd-preview-media')), 'video element');
   assert.equal(root.querySelector('video.dd-preview-media').controls, true);
   assert.match(root.querySelector('video.dd-preview-media').getAttribute('src'), /^blob:/);
@@ -307,8 +332,9 @@ test('ZIP preview: auto-resolve, list all entries, text fallback, image/video an
 
   search.value = '';
   search.dispatchEvent(new window.Event('input', { bubbles: true }));
-  await waitFor(() => root.querySelectorAll('.dd-preview-row').length === 9, 'search reset');
+  await waitFor(() => Boolean(previewRow(window, 'empty.txt')) && Boolean(previewRow(window, 'docs')), 'search reset');
   assert.equal(root.querySelector('[data-role="preview-count"]').textContent, '共 9 项');
+  assert.equal(previewRow(window, 'docs').getAttribute('aria-expanded'), 'true', 'tree expansion state should survive search');
 
   root.querySelector('[data-role="preview-close"]').click();
   assert.equal(root.querySelector('[data-role="preview"]').hidden, true);
@@ -323,20 +349,35 @@ test('RAR preview: lists directories and reads a compressed RAR entry through Ra
   const root = shadow(window);
 
   await openPreview(window, 'stuff.rar');
-  await waitFor(() => root.querySelectorAll('.dd-preview-row').length === 8, 'RAR entries listed');
+  await waitFor(() => Boolean(previewRow(window, 'stuff')), 'RAR root folder listed');
   assert.equal(root.querySelector('[data-role="preview-format"]').textContent, 'RAR');
   assert.equal(root.querySelector('[data-role="preview-subtitle"]').textContent, '6 个文件 · 2 个文件夹');
+  assert.equal(root.querySelector('[data-role="preview-count"]').textContent, '共 8 项');
+  assert.equal(root.querySelectorAll('.dd-preview-row').length, 1, 'RAR root folder should start collapsed');
+  assert.equal(previewRow(window, 'stuff/long.txt'), undefined);
+  await expandPreviewFolder(window, 'stuff');
+  await waitFor(() => Boolean(previewRow(window, 'stuff/birds')), 'nested RAR folder listed');
+  assert.equal(previewRow(window, 'stuff/birds').getAttribute('aria-expanded'), 'false');
+  assert.equal(previewRow(window, 'stuff/birds/bird.txt'), undefined, 'second-level folder should be collapsed');
   assert.ok(Array.from(root.querySelectorAll('.dd-preview-row-name')).some((item) => item.textContent.includes('ⓤⓝⓘⓒⓞⓓⓔ')));
-  assert.equal(previewRow(window, 'stuff/birds/').disabled, true);
 
-  previewRow(window, 'stuff/long.txt').click();
+  await expandPreviewFolder(window, 'stuff/birds');
+  await waitFor(() => Boolean(previewRow(window, 'stuff/birds/bird.txt')), 'second-level folder expanded');
+  previewRow(window, 'stuff/birds/bird.txt').click();
+  await waitFor(() => root.querySelector('.dd-preview-text')?.textContent === 'parrot\n', 'nested RAR file preview');
+  previewRow(window, 'stuff/birds').click();
+  await waitFor(() => !previewRow(window, 'stuff/birds/bird.txt'), 'folder collapse hides children');
+  assert.equal(previewRow(window, 'stuff/cat.txt') !== undefined, true, 'collapsing nested folder should keep sibling files');
+
+  await clickPreviewFile(window, 'stuff/long.txt');
   await waitFor(() => root.querySelector('.dd-preview-text')?.textContent.length === 1601, 'compressed RAR text preview');
   assert.ok(root.querySelector('.dd-preview-text').textContent.startsWith('compress'));
 
   root.querySelector('[data-role="preview-close"]').click();
   assert.equal(root.querySelector('[data-role="preview"]').hidden, true);
   findRow(window, 'stuff.rar').querySelector('[data-action="preview"]').click();
-  await waitFor(() => root.querySelectorAll('.dd-preview-row').length === 8, 'RAR preview can be reopened after disposal');
+  await waitFor(() => Boolean(previewRow(window, 'stuff')), 'RAR preview can be reopened after disposal');
+  assert.equal(root.querySelectorAll('.dd-preview-row').length, 1, 'reopened preview should reset folder expansion');
   assert.deepEqual(errors, []);
 });
 
@@ -364,14 +405,16 @@ test('preview entry list is virtualized and can scroll to every entry', async (t
 
   await openPreview(window, 'many.zip');
   await waitFor(() => root.querySelector('[data-role="preview-count"]').textContent === '共 120 项', 'many entries loaded');
-  await waitFor(() => root.querySelectorAll('.dd-preview-row').length > 0, 'some rows rendered');
+  await expandPreviewFolder(window, 'batch');
+  await waitFor(() => Boolean(previewRow(window, 'batch/file-000.txt')), 'some rows rendered');
   const initialCount = root.querySelectorAll('.dd-preview-row').length;
   assert.ok(initialCount < 120, 'virtualized list should not render every row at once');
   assert.ok(previewRow(window, 'batch/file-000.txt'));
   assert.equal(previewRow(window, 'batch/file-119.txt'), undefined);
 
   const list = root.querySelector('[data-role="preview-list"]');
-  list.scrollTop = 100 * 36;
+  // 根节点里是 batch 文件夹，展开后共 121 行（1 个文件夹 + 120 个文件）。
+  list.scrollTop = 121 * 36 - 500;
   list.dispatchEvent(new window.Event('scroll'));
   await waitFor(() => Boolean(previewRow(window, 'batch/file-119.txt')), 'last entry rendered after scrolling');
   assert.equal(previewRow(window, 'batch/file-000.txt'), undefined);
