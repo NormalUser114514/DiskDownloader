@@ -1,6 +1,6 @@
 {
   "name": "disk-downloader",
-  "version": "1.3.0",
+  "version": "1.3.3",
   "private": true,
   "description": "油猴脚本：解析百度/夸克网盘分享页，在线预览压缩包及常见文档，支持浏览器直接下载以及 Gopeed、cURL、aria2 下载。",
   "repository": {

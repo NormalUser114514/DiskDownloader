@@ -303,6 +303,7 @@ test('ZIP preview: auto-resolve, tree entries, text, unsupported format, media a
     Array.from(root.querySelectorAll('.dd-preview-row-name')).map((item) => item.textContent),
     ['docs', '资料', 'src', 'data', 'pics', 'movies', 'empty.txt', 'logs', 'folder']
   );
+  assert.equal(previewRow(window, 'docs').querySelector('.dd-type-icon')?.dataset.iconKind, 'folder');
   assert.equal(previewRow(window, 'docs').getAttribute('aria-expanded'), 'false');
   assert.equal(previewRow(window, 'docs/hello.txt'), undefined, 'collapsed folder children should not be rendered');
   assert.equal(previewRow(window, 'folder').disabled, true, 'empty folder should be visible but not expandable');
@@ -321,6 +322,7 @@ test('ZIP preview: auto-resolve, tree entries, text, unsupported format, media a
 
   await clickPreviewFile(window, 'src/main.cpp');
   await waitFor(() => root.querySelector('.dd-preview-text')?.textContent.includes('#include <iostream>'), 'C++ text preview');
+  assert.equal(previewRow(window, 'src/main.cpp').querySelector('.dd-type-icon')?.dataset.iconKind, 'code');
 
   await clickPreviewFile(window, 'data/raw.dat');
   await waitFor(() => previewText(window).includes('不支持预览此格式'), 'unknown binary format rejected');
@@ -334,6 +336,7 @@ test('ZIP preview: auto-resolve, tree entries, text, unsupported format, media a
 
   await clickPreviewFile(window, 'pics/pixel.png');
   await waitFor(() => Boolean(root.querySelector('img.dd-preview-media')), 'image element');
+  assert.equal(previewRow(window, 'pics/pixel.png').querySelector('.dd-type-icon')?.dataset.iconKind, 'image');
   assert.match(root.querySelector('img.dd-preview-media').getAttribute('src'), /^blob:/);
   assert.equal(root.querySelector('img.dd-preview-media').alt, 'pics/pixel.png');
 
@@ -541,6 +544,36 @@ test('preview entry list is virtualized and can scroll to every entry', async (t
   list.dispatchEvent(new window.Event('scroll'));
   await waitFor(() => Boolean(previewRow(window, 'batch/file-119.txt')), 'last entry rendered after scrolling');
   assert.equal(previewRow(window, 'batch/file-000.txt'), undefined);
+  assert.deepEqual(errors, []);
+});
+
+test('ZIP preview: GBK filenames without UTF-8 flag are shown as Chinese', async (t) => {
+  const { dom, window, errors } = createPreviewDom({ sample: 'gbk_names.zip', displayName: 'gbk_names.zip' });
+  t.after(() => dom.window.close());
+  const root = shadow(window);
+
+  await openPreview(window, 'gbk_names.zip');
+  await waitFor(() => Boolean(previewRow(window, 'Guitarpro8.1.5 Build31 (x64)')), 'GBK archive root folder');
+  await expandPreviewFolder(window, 'Guitarpro8.1.5 Build31 (x64)');
+  await waitFor(
+    () => Boolean(previewRow(window, 'Guitarpro8.1.5 Build31 (x64)/GuitarPro安装说明.txt')),
+    'GBK Chinese filename decoded'
+  );
+  assert.equal(
+    previewRow(window, 'Guitarpro8.1.5 Build31 (x64)/GuitarPro安装说明.txt').querySelector('.dd-type-icon')?.dataset.iconKind,
+    'document'
+  );
+  assert.equal(
+    previewRow(window, 'Guitarpro8.1.5 Build31 (x64)/guitar-pro-8-setup.exe').querySelector('.dd-type-icon')?.dataset.iconKind,
+    'executable'
+  );
+  assert.equal(
+    previewRow(window, 'Guitarpro8.1.5 Build31 (x64)/GuitarPro安装说明.txt').textContent.includes('\uFFFD'),
+    false
+  );
+  await clickPreviewFile(window, 'Guitarpro8.1.5 Build31 (x64)/GuitarPro安装说明.txt');
+  await waitFor(() => root.querySelector('.dd-preview-text')?.textContent === '安装说明内容\n', 'GBK named text preview');
+  assert.equal(root.querySelector('[data-role="preview-file-name"]').textContent, 'Guitarpro8.1.5 Build31 (x64)/GuitarPro安装说明.txt');
   assert.deepEqual(errors, []);
 });
 

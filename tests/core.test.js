@@ -432,3 +432,32 @@ test('formatBytes produces readable sizes', () => {
   assert.equal(core.formatBytes(1024 ** 4 * 2), '2.00 TB');
   assert.equal(core.formatBytes(-1), '未知大小');
 });
+
+test('file icon kinds follow archive, executable, document and fallback types', () => {
+  assert.equal(core.getFileIconKind('Guitarpro8.1.5 Build 31.zip'), 'archive');
+  assert.equal(core.getFileIconKind('setup.part1.rar'), 'archive');
+  assert.equal(core.getFileIconKind('guitar-pro-8-setup.exe'), 'executable');
+  assert.equal(core.getFileIconKind('manual.docx'), 'document');
+  assert.equal(core.getFileIconKind('notes.txt'), 'document');
+  assert.equal(core.getFileIconKind('report.xlsx'), 'spreadsheet');
+  assert.equal(core.getFileIconKind('slides.pptx'), 'presentation');
+  assert.equal(core.getFileIconKind('cover.png'), 'image');
+  assert.equal(core.getFileIconKind('clip.mp4'), 'video');
+  assert.equal(core.getFileIconKind('song.mp3'), 'audio');
+  assert.equal(core.getFileIconKind('src/main.cpp'), 'code');
+  assert.equal(core.getFileIconKind('app.py'), 'code');
+  assert.equal(core.getFileIconKind('setup.bat'), 'code');
+  assert.equal(core.getFileIconKind('build.ps1'), 'code');
+  assert.equal(core.getFileIconKind('data/raw.dat'), 'file');
+  assert.equal(core.getFileIconKind('README'), 'document');
+});
+
+test('archive names recover GB18030 bytes after UTF-8 replacement characters', () => {
+  const gbk = Uint8Array.from([71, 117, 105, 116, 97, 114, 80, 114, 111, 176, 178, 215, 176, 203, 181, 195, 247, 46, 116, 120, 116]);
+  const garbled = new TextDecoder('utf-8').decode(gbk);
+  assert.match(garbled, /\uFFFD/);
+  assert.equal(core.decodeArchiveNameBytes(gbk), 'GuitarPro安装说明.txt');
+  assert.equal(core.decodeArchiveNameBytes(Buffer.from('docs/hello.txt', 'utf8')), 'docs/hello.txt');
+  assert.equal(core.recoverPreviewEntryName(garbled, gbk), 'GuitarPro安装说明.txt');
+  assert.equal(core.recoverPreviewEntryName('Crack UZ1', Buffer.from('Crack UZ1')), 'Crack UZ1');
+});
