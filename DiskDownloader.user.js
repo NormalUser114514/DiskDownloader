@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         网盘下载助手（DiskDownloader）
 // @namespace    disk-downloader
-// @version      1.2.1
-// @description  在百度网盘 / 夸克网盘分享页解析文件，在线预览 ZIP/RAR/7z 及其中的 Word/Excel/PowerPoint/PDF 等常见文档，并生成 Gopeed、cURL、aria2 下载任务
+// @version      1.3.0
+// @description  在百度网盘 / 夸克网盘分享页解析文件，在线预览压缩包及其中的常见文档，并支持浏览器直接下载、Gopeed、cURL、aria2
 // @author       DiskDownloader
 // @match        https://pan.baidu.com/s/*
 // @match        https://yun.baidu.com/s/*
@@ -16,6 +16,7 @@
 // @grant        GM_setClipboard
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_download
 // @grant        GM_registerMenuCommand
 // @grant        GM_cookie
 // @connect      pan.baidu.com
@@ -42,7 +43,7 @@
   // ==========================================================================
 
   const APP_NAME = '网盘下载助手';
-  const APP_VERSION = '1.2.1';
+  const APP_VERSION = '1.3.0';
 
   // 夸克换链接口要求客户端 UA。
   const QUARK_CLIENT_UA =
@@ -2198,6 +2199,110 @@ lzma1/lib/index.js:
     setStatus('', false);
   }
 
+  function browserDownloadErrorText(error) {
+    const code = error && error.error ? String(error.error) : '';
+    if (code === 'not_enabled') return '脚本管理器的下载功能未开启';
+    if (code === 'not_permitted') return '尚未授予脚本管理器下载权限';
+    if (code === 'not_whitelisted') return '脚本管理器不允许下载这个文件扩展名';
+    if (code === 'not_supported') return '当前脚本管理器不支持下载功能';
+    if (error && typeof error.details === 'string' && error.details) return error.details;
+    return '脚本管理器的下载请求失败';
+  }
+
+  function triggerAnchorBrowserDownload(url, name) {
+    try {
+      const normalizedUrl = normalizeHttpUrl(url);
+      const anchor = document.createElement('a');
+      anchor.href = normalizedUrl;
+      anchor.download = name;
+      anchor.target = '_blank';
+      anchor.rel = 'noopener';
+      // 尽量模拟解析直链时使用的 Referer：百度使用完整分享页地址，夸克使用站点根地址。
+      anchor.referrerPolicy = state.platform === 'baidu' ? 'unsafe-url' : 'strict-origin-when-cross-origin';
+      anchor.style.display = 'none';
+      (document.body || document.documentElement).appendChild(anchor);
+      anchor.click();
+      setTimeout(() => anchor.remove(), 1000);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function startBrowserDownload(node, options = {}) {
+    if (!node || !node.result || !node.result.url) return false;
+    const quiet = Boolean(options.quiet);
+    let url;
+    try {
+      url = normalizeHttpUrl(node.result.url);
+    } catch (error) {
+      showToast(error && error.message ? error.message : '下载地址无效。', 'err', 6000);
+      return false;
+    }
+    const name = sanitizeFileName(node.downloadName || node.name || 'download');
+    const headers = {};
+    for (const [key, value] of Object.entries(node.result.headers || {})) {
+      const cleaned = sanitizeHeaderValue(value);
+      if (cleaned) headers[key] = cleaned;
+    }
+
+    if (typeof GM_download !== 'function') {
+      const ok = triggerAnchorBrowserDownload(url, name);
+      if (!quiet) showToast(ok ? '已开始浏览器下载：' + name : '无法启动浏览器下载。', ok ? 'ok' : 'err', 5000);
+      return ok;
+    }
+
+    let fallbackUsed = false;
+    const fallback = (reason) => {
+      if (fallbackUsed) return false;
+      fallbackUsed = true;
+      const ok = triggerAnchorBrowserDownload(url, name);
+      if (!ok) {
+        showToast('无法启动浏览器下载。' + (reason ? ' ' + reason : ''), 'err', 6000);
+      } else if (!quiet) {
+        showToast(reason + '，已改用浏览器直链下载：' + name, 'info', 6000);
+      }
+      return ok;
+    };
+
+    try {
+      GM_download({
+        url,
+        name,
+        headers,
+        saveAs: false,
+        conflictAction: 'uniquify',
+        onload: () => {
+          if (!quiet) showToast('浏览器下载完成：' + name, 'ok');
+        },
+        onerror: (error) => fallback(browserDownloadErrorText(error)),
+        ontimeout: () => fallback('浏览器下载超时')
+      });
+      if (!quiet) showToast('已开始浏览器下载：' + name, 'ok');
+      return true;
+    } catch (error) {
+      return fallback(error && error.message ? error.message : 'GM_download 调用失败');
+    }
+  }
+
+  function downloadAllResolvedInBrowser() {
+    const resolved = state.fileNodes.filter((node) => node.result && node.result.url);
+    if (!resolved.length) {
+      showToast('还没有可下载的已解析文件。', 'info');
+      return;
+    }
+    assignResolvedNames(state.fileNodes);
+    let started = 0;
+    for (const node of resolved) {
+      if (startBrowserDownload(node, { quiet: true })) started += 1;
+    }
+    showToast(
+      '已发起 ' + started + ' 个浏览器下载。' + (started > 1 ? '若浏览器询问是否允许下载多个文件，请选择允许。' : ''),
+      started ? 'ok' : 'err',
+      6000
+    );
+  }
+
   function resolvedEntriesForCopy() {
     assignResolvedNames(state.fileNodes);
     const entries = state.fileNodes
@@ -2812,6 +2917,7 @@ lzma1/lib/index.js:
             <span data-role="status"></span>
           </div>
           <div class="dd-foot-actions">
+            <button type="button" class="dd-btn dd-primary" data-role="browser-download-all" title="用浏览器逐个下载全部已解析文件；如浏览器询问是否允许下载多个文件，请选择允许">全部浏览器下载</button>
             <button type="button" class="dd-btn dd-primary" data-role="send-all">发送全部到 Gopeed</button>
             <button type="button" class="dd-btn" data-role="copy-all-curl">全部 cURL</button>
             <button type="button" class="dd-btn" data-role="copy-all-aria2">全部 aria2c</button>
@@ -2889,6 +2995,7 @@ lzma1/lib/index.js:
         resolvedCount: query('[data-role="resolved-count"]'),
         resolvedTime: query('[data-role="resolved-time"]'),
         status: query('[data-role="status"]'),
+        browserDownloadAll: query('[data-role="browser-download-all"]'),
         sendAll: query('[data-role="send-all"]'),
         copyAllCurl: query('[data-role="copy-all-curl"]'),
         copyAllAria2: query('[data-role="copy-all-aria2"]'),
@@ -2931,6 +3038,7 @@ lzma1/lib/index.js:
     });
     refs.tree.addEventListener('click', handleTreeClick);
     refs.tree.addEventListener('change', handleTreeChange);
+    refs.browserDownloadAll.addEventListener('click', () => downloadAllResolvedInBrowser());
     refs.sendAll.addEventListener('click', () => sendAllResolvedToGopeed());
     refs.copyAllCurl.addEventListener('click', copyAllCurl);
     refs.copyAllAria2.addEventListener('click', copyAllAria2);
@@ -3220,6 +3328,7 @@ lzma1/lib/index.js:
     }
     if (node.status === 'resolved' && node.result && node.result.url) {
       definitions.push(
+        ['浏览器下载', 'browser-download', 'dd-mini dd-mini-primary', '用浏览器直接下载已解析的直链（自动开始）'],
         ['Gopeed', 'gopeed', archiveCandidate ? 'dd-mini' : 'dd-mini dd-mini-primary', '发送到 Gopeed：启用 API 时直接推送，否则调用 gopeed:// 协议'],
         ['cURL', 'curl', 'dd-mini', '复制带 UA / Referer / Cookie 的 cURL 命令'],
         ['aria2', 'aria2', 'dd-mini', '复制带请求头的 aria2c 命令'],
@@ -3397,6 +3506,7 @@ lzma1/lib/index.js:
     ui.refs.footer.hidden = false;
     ui.refs.resolvedCount.textContent = '已解析 ' + resolved.length + ' 个文件';
     ui.refs.resolvedTime.textContent = state.resolvedAt ? '最近解析 ' + formatClock(state.resolvedAt) : '';
+    ui.refs.browserDownloadAll.disabled = state.pushing;
     ui.refs.sendAll.disabled = state.pushing;
     ui.refs.sendAll.title = state.settings.gopeedEnabled
       ? '通过 Gopeed API 批量创建下载任务'
@@ -3443,6 +3553,12 @@ lzma1/lib/index.js:
     }
     if (action === 'preview') {
       openPreviewForNode(node);
+      return;
+    }
+    if (action === 'browser-download') {
+      if (!node.result) return;
+      assignResolvedNames(state.fileNodes);
+      startBrowserDownload(node);
       return;
     }
     if (action === 'gopeed') {

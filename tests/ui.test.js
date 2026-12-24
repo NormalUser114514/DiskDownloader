@@ -85,6 +85,11 @@ function quarkStub({ downloadErrorCode = 0 } = {}) {
       window.GM_setValue = (key, value) => { window.__settings[key] = value; };
       window.GM_setClipboard = (text) => { window.__clipboard = String(text); };
       window.GM_registerMenuCommand = () => {};
+      window.__gmDownloads = [];
+      window.GM_download = (options) => {
+        window.__gmDownloads.push({ url: options.url, name: options.name, headers: options.headers, saveAs: options.saveAs, conflictAction: options.conflictAction });
+        return { abort() {} };
+      };
       window.GM_cookie = {
         list: (details, callback) => {
           window.__cookieCalls = window.__cookieCalls || [];
@@ -201,6 +206,11 @@ function baiduStub({ withZip = false } = {}) {
       window.GM_setValue = (key, value) => { window.__settings[key] = value; };
       window.GM_setClipboard = (text) => { window.__clipboard = String(text); };
       window.GM_registerMenuCommand = () => {};
+      window.__gmDownloads = [];
+      window.GM_download = (options) => {
+        window.__gmDownloads.push({ url: options.url, name: options.name, headers: options.headers, saveAs: options.saveAs, conflictAction: options.conflictAction });
+        return { abort() {} };
+      };
       window.GM_cookie = {
         list: (details, callback) => setTimeout(() => callback(cookies, null), 0)
       };
@@ -472,6 +482,85 @@ test('Quark flow: scan, resolve, copy cURL, push Gopeed task', async (t) => {
   assert.deepEqual(jsdomErrors, []);
 });
 
+test('Browser download: resolved row and footer use GM_download with download headers', async (t) => {
+  const { dom, window, jsdomErrors } = createDom('https://pan.quark.cn/s/quarkdemo?pwd=9999', quarkStub());
+  t.after(() => dom.window.close());
+  const root = shadow(window);
+  root.querySelector('.dd-fab').click();
+  await waitFor(() => root.querySelectorAll('.dd-row').length === 4, 'Quark file rows');
+  root.querySelector('[data-role="select-all"]').click();
+  root.querySelector('[data-role="resolve"]').click();
+  await waitFor(() => root.querySelectorAll('.dd-badge.ok').length === 3, 'Quark resolution');
+
+  const row = findRow(window, (item) => item.querySelector('.dd-name')?.textContent === 'README.txt');
+  const button = row.querySelector('[data-action="browser-download"]');
+  assert.ok(button, 'resolved row should have a browser download button');
+  assert.equal(button.textContent, '浏览器下载');
+  button.click();
+  assert.equal(window.__gmDownloads.length, 1);
+  const first = window.__gmDownloads[0];
+  assert.equal(first.url, 'https://dl.quark.cn/mock/fileRoot?sign=quark-test');
+  assert.equal(first.name, 'README.txt');
+  assert.equal(first.saveAs, false);
+  assert.equal(first.conflictAction, 'uniquify');
+  assert.equal(first.headers.Referer, 'https://pan.quark.cn/');
+  assert.match(first.headers['User-Agent'], /quark-cloud-drive/);
+  assert.match(first.headers.Cookie, /__puus=puus-test/);
+  assert.match(text(window, '[data-role="toast"]'), /已开始浏览器下载：README\.txt/);
+
+  const allButton = root.querySelector('[data-role="browser-download-all"]');
+  assert.ok(allButton, 'footer browser download button');
+  assert.equal(allButton.disabled, false);
+  window.__gmDownloads.length = 0;
+  allButton.click();
+  assert.equal(window.__gmDownloads.length, 3);
+  assert.deepEqual(Array.from(window.__gmDownloads, (item) => item.name).sort(), ['README.txt', 'a.pdf', 'b.pdf']);
+  assert.ok(window.__gmDownloads.every((item) => item.url.startsWith('https://dl.quark.cn/mock/')));
+  assert.match(text(window, '[data-role="toast"]'), /已发起 3 个浏览器下载/);
+  assert.deepEqual(jsdomErrors, []);
+});
+
+test('Browser download: falls back to an anchor when GM_download fails or is unavailable', async (t) => {
+  const { dom, window, jsdomErrors } = createDom('https://pan.quark.cn/s/quarkdemo?pwd=9999', quarkStub());
+  t.after(() => dom.window.close());
+  const root = shadow(window);
+  root.querySelector('.dd-fab').click();
+  await waitFor(() => root.querySelectorAll('.dd-row').length === 4, 'Quark file rows');
+  root.querySelector('[data-role="select-all"]').click();
+  root.querySelector('[data-role="resolve"]').click();
+  await waitFor(() => root.querySelectorAll('.dd-badge.ok').length === 3, 'Quark resolution');
+
+  const anchors = [];
+  window.HTMLAnchorElement.prototype.click = function captureAnchor() {
+    anchors.push({
+      href: this.getAttribute('href'),
+      download: this.getAttribute('download'),
+      target: this.getAttribute('target'),
+      referrerPolicy: this.referrerPolicy
+    });
+  };
+  window.GM_download = (options) => {
+    setTimeout(() => options.onerror && options.onerror({ error: 'not_whitelisted' }), 0);
+    return { abort() {} };
+  };
+  const row = findRow(window, (item) => item.querySelector('.dd-name')?.textContent === 'README.txt');
+  row.querySelector('[data-action="browser-download"]').click();
+  await waitFor(() => anchors.length === 1, 'anchor fallback after GM_download error');
+  assert.equal(anchors[0].href, 'https://dl.quark.cn/mock/fileRoot?sign=quark-test');
+  assert.equal(anchors[0].download, 'README.txt');
+  assert.equal(anchors[0].target, '_blank');
+  assert.equal(anchors[0].referrerPolicy, 'strict-origin-when-cross-origin');
+  assert.match(text(window, '[data-role="toast"]'), /已改用浏览器直链下载：README\.txt/);
+
+  anchors.length = 0;
+  window.GM_download = undefined;
+  row.querySelector('[data-action="browser-download"]').click();
+  assert.equal(anchors.length, 1, 'anchor fallback when GM_download is unavailable');
+  assert.equal(anchors[0].href, 'https://dl.quark.cn/mock/fileRoot?sign=quark-test');
+  assert.match(text(window, '[data-role="toast"]'), /已开始浏览器下载：README\.txt/);
+  assert.deepEqual(jsdomErrors, []);
+});
+
 test('Quark fatal download error marks the batch failed instead of leaving rows busy', async (t) => {
   const { dom, window, jsdomErrors } = createDom(
     'https://pan.quark.cn/s/quarkdemo?pwd=9999',
@@ -522,6 +611,14 @@ test('Baidu flow: scan folders, resolve files, carry full download headers', asy
   assert.ok(downloadUrls.every((url) => url.searchParams.get('jsToken') === 'js-token-test'));
   const forms = downloadCalls.map((call) => new URLSearchParams(call.body));
   assert.ok(forms.some((form) => form.get('extra') && JSON.parse(form.get('extra')).sekey === 'bdclnd-test'));
+
+  const browserRow = findRow(window, (row) => row.querySelector('[data-action="browser-download"]'));
+  browserRow.querySelector('[data-action="browser-download"]').click();
+  assert.equal(window.__gmDownloads.length, 1);
+  assert.ok(window.__gmDownloads[0].url.startsWith('https://d.pcs.baidu.com/file/mock/'));
+  assert.match(window.__gmDownloads[0].headers.Cookie, /BDUSS=bduss-test/);
+  assert.equal(window.__gmDownloads[0].headers.Referer, 'https://pan.baidu.com/s/1testSurl');
+  assert.equal(window.__gmDownloads[0].headers['User-Agent'], window.navigator.userAgent);
 
   const gopeedRow = findRow(window, (row) => row.querySelector('[data-action="gopeed"]'));
   gopeedRow.querySelector('[data-action="gopeed"]').click();
