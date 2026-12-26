@@ -28,6 +28,7 @@
 ### v1.3.4
 
 - 修复百度分享页对大文件不下发直链的问题。接口返回 `errno: 0` 但 `list` 是字符串时，脚本会自动在当前账号的网盘根目录创建 `/DiskDownloader_Temp_<时间戳>`，通过 `/share/transfer` 临时转存该文件，再用个人网盘的 PCS 下载端点取链；这条回退链路会使用 `User-Agent: pan.baidu.com`，浏览器下载时优先使用 `GM_download`。临时转存会占用网盘空间，且不会自动删除，下载完成后请手动删除该临时目录。
+- 当 Tampermonkey 以 `not_whitelisted` 拒绝 `GM_download` 下载 `.exe` 时，错误提示会附带可点击的“打开篡改猴下载设置”链接（Chrome / Edge）。原页面会保留 Downloads → Whitelisted File Extensions 的操作说明；把 `exe` 加入白名单后，直接回到原页重试“浏览器下载”，无需刷新或重新解析。
 - 修复已登录百度网盘时仍提示未读取到 `BDUSS` 的问题。现在会按当前页面、分区 Cookie 和 `BDUSS` / `BDUSS_BFESS` 重新读取登录 Cookie；如果脚本管理器只能读取页面可见 Cookie，会改为提示浏览器下载可沿用登录态、但复制的命令行可能缺少登录 Cookie。
 - 移除 Gopeed 推送功能及相关设置：不再显示文件的 Gopeed 按钮、“发送全部到 Gopeed”以及 Gopeed API 地址 / Token 设置。
 - 保留浏览器下载、cURL、aria2c 和 URL 操作，以及复制的命令格式设置。
@@ -100,7 +101,7 @@
 2. 安装脚本：
    - 打开 `DiskDownloader.user.js`，在脚本管理器中新建脚本，粘贴保存；或
    - 将 `DiskDownloader.user.js` 拖入浏览器窗口，按提示安装。
-3. 首次安装时，脚本管理器会请求 `GM_xmlhttpRequest`、`GM_cookie`、`GM_download` 等权限，请允许；下载时如果脚本管理器单独询问是否允许下载，也请确认。
+3. 首次安装时，脚本管理器会请求 `GM_xmlhttpRequest`、`GM_cookie`、`GM_download`、`GM_openInTab` 等权限，请允许；下载时如果脚本管理器单独询问是否允许下载，也请确认。
 4. **在浏览器里登录对应网盘**，然后打开分享链接并刷新页面。
 
 脚本使用 `@match` 仅注入分享页，不会在网盘首页或其它网站运行。
@@ -205,7 +206,7 @@ curl -L --fail --retry 3 --output '文件名.mp4' --header 'User-Agent: ...' --h
 
 - 脚本会发起真实的浏览器下载。如果浏览器已经把下载绑定到 IDM、Motrix 或其他下载器，下载器应弹出窗口并开始任务。
 - 批量下载多个文件时，Chrome / Edge 可能询问是否允许下载多个文件，请选择允许。
-- 如果页面下载没能启动，脚本会再尝试 `GM_download`；这时需要脚本管理器允许下载。百度大文件临时转存后的回退链路会直接使用 `GM_download`，并把 UA 设为 `pan.baidu.com`。
+- 如果页面下载没能启动，脚本会再尝试 `GM_download`；这时需要脚本管理器允许下载。百度大文件临时转存后的回退链路会直接使用 `GM_download`，并把 UA 设为 `pan.baidu.com`。如果提示脚本管理器不允许这个扩展名，点提示中的“打开篡改猴下载设置”，在 Downloads → Whitelisted File Extensions 中加入 `exe` 后回原页重试。
 - 如果下载器已经接手，但任务返回 401 / 403，请确认脚本管理器是否可读取 HttpOnly Cookie（Tampermonkey Beta / Violentmonkey 的 HTTP-only 权限），或改用 cURL 命令；它会带上 `User-Agent`、`Referer` 和 `Cookie`。
 
 **Q：解析成功但下载 401 / 403？**
@@ -218,7 +219,7 @@ curl -L --fail --retry 3 --output '文件名.mp4' --header 'User-Agent: ...' --h
 
 **Q：百度提示“该文件超出分享页直接下载限制”？**
 
-这是平台对分享直链的限制。现在脚本会对 `errno: 0` 且 `list` 为字符串的大文件自动尝试：在“我的网盘”创建临时目录 → 转存当前文件 → 用个人网盘 PCS 下载端点取链。需要登录账号；会占用网盘空间，临时目录（`/DiskDownloader_Temp_<时间戳>`）不会自动删除，请在下载完成后手动删除。若转存失败，请检查登录状态、网盘空间和脚本管理器的 `GM_download` 权限。
+这是平台对分享直链的限制。现在脚本会对 `errno: 0` 且 `list` 为字符串的大文件自动尝试：在“我的网盘”创建临时目录 → 转存当前文件 → 用个人网盘 PCS 下载端点取链。需要登录账号；会占用网盘空间，临时目录（`/DiskDownloader_Temp_<时间戳>`）不会自动删除，请在下载完成后手动删除。若出现“脚本管理器不允许下载这个文件扩展名”，不是解析失败，而是 Tampermonkey 的 `.exe` 下载白名单限制：点击提示里的“打开篡改猴下载设置”，在 Downloads → Whitelisted File Extensions 加入 `exe`，回到原页重试“浏览器下载”即可。
 
 **Q：夸克提示“请先登录”或 `23018`？**
 
@@ -252,7 +253,7 @@ npm test
 测试包括：
 
 - `tests/core.test.js`：链接识别、请求构造（含大文件临时转存 / PCS 回退）、响应解析、错误映射、Cookie 头、cURL / aria2c 命令、文件树与选择逻辑等。
-- `tests/ui.test.js`：用 jsdom 跑真实用户脚本的 shadow DOM，模拟夸克 / 百度接口，验证扫描、选择、解析、复制、浏览器下载触发、百度大文件临时转存回退、Cookie 读取、Gopeed 控件移除及旧设置清理和提取码流程。
+- `tests/ui.test.js`：用 jsdom 跑真实用户脚本的 shadow DOM，模拟夸克 / 百度接口，验证扫描、选择、解析、复制、浏览器下载触发、百度大文件临时转存回退、`not_whitelisted` 时的设置链接、Cookie 读取、Gopeed 控件移除及旧设置清理和提取码流程。
 - `tests/preview.test.js`：用模拟的 Range 直链和样本压缩包验证 ZIP / RAR / 7z 在线预览，包括自动解析直链、树形文件夹展开、虚拟列表滚动、GBK 中文文件名、文本/图片/视频、Word/Excel/PowerPoint/PDF、不支持格式提示、加密包、分卷包和 Range 不支持等。样本放在 `tests/fixtures/preview/`。
 
 脚本文件本身不依赖构建工具，直接安装 `DiskDownloader.user.js` 即可。压缩包预览所用的 `random-access-archive@0.1.0` 和 `unrarit@0.0.6` 已经内嵌在用户脚本中，运行时不再从第三方 CDN 加载代码；许可证和版权声明见 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)。其中 `unrarit` 带有一个本地修复：WASM 内存增长后改为通过实时 getter 读取当前堆视图，避免解压 RAR 时出现 `detached ArrayBuffer`。压缩包文件名若不是合法 UTF-8，会再按 GB18030 识别，避免中文名显示成乱码。

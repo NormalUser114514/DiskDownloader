@@ -727,6 +727,68 @@ test('Baidu flow: a size-limited file falls back to temporary transfer and a per
   assert.deepEqual(jsdomErrors, []);
 });
 
+test('Baidu flow: not_whitelisted GM_download error offers a Tampermonkey settings link', async (t) => {
+  const { dom, window, jsdomErrors } = createDom('https://pan.baidu.com/s/1testSurl', baiduStub({ largeFid: '100' }));
+  t.after(() => dom.window.close());
+  const root = shadow(window);
+  root.querySelector('.dd-fab').click();
+  await waitFor(() => root.querySelectorAll('.dd-row').length === 4, 'Baidu file rows');
+  root.querySelector('[data-role="select-all"]').click();
+  root.querySelector('[data-role="resolve"]').click();
+  await waitFor(
+    () => root.querySelectorAll('.dd-badge.ok').length === 3 && !root.querySelector('[data-role="footer"]').hidden,
+    'Baidu resolution before download error'
+  );
+
+  const opened = [];
+  window.GM_openInTab = (url, options) => {
+    opened.push({ url, options });
+    return { close() {} };
+  };
+  const failDownload = (options) => {
+    window.__gmDownloadAttempt = options;
+    setTimeout(() => options.onerror && options.onerror({ error: 'not_whitelisted' }), 0);
+    return { abort() {} };
+  };
+  const succeedDownload = (options) => {
+    window.__gmDownloadAttempt = options;
+    return { abort() {} };
+  };
+  window.GM_download = failDownload;
+  const row = findRow(window, (item) => item.querySelector('.dd-name')?.textContent === '视频.mp4');
+  row.querySelector('[data-action="browser-download"]').click();
+  await waitFor(
+    () => text(window, '[data-role="toast"]').includes('Whitelisted File Extensions'),
+    'whitelist guidance toast'
+  );
+
+  const toast = root.querySelector('[data-role="toast"]');
+  assert.equal(toast.hidden, false);
+  assert.match(toast.textContent, /脚本管理器不允许下载这个文件扩展名/);
+  assert.match(toast.textContent, /Downloads → Whitelisted File Extensions/);
+  const link = toast.querySelector('[data-role="toast-link"]');
+  assert.ok(link, 'toast should include an action link');
+  assert.equal(link.tagName, 'BUTTON');
+  assert.match(link.textContent, /打开篡改猴下载设置/);
+  link.click();
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].url, 'chrome-extension://dhdgffkkebhmkfjojejmpbldmpobfkfo/options.html#nav=settings');
+  assert.equal(opened[0].options && opened[0].options.active, true);
+  await sleep(1400);
+  assert.equal(toast.hidden, false, 'the guidance should remain visible while the user changes settings');
+  assert.ok(toast.querySelector('[data-role="toast-link"]'));
+
+  window.GM_download = succeedDownload;
+  row.querySelector('[data-action="browser-download"]').click();
+  await waitFor(
+    () => !text(window, '[data-role="toast"]').includes('Whitelisted File Extensions'),
+    'new toast replaces whitelist guidance'
+  );
+  assert.equal(root.querySelector('[data-role="toast-link"]'), null);
+  assert.match(text(window, '[data-role="toast"]'), /已改用脚本管理器下载：视频\.mp4/);
+  assert.deepEqual(jsdomErrors, []);
+});
+
 test('Baidu flow: reads partitioned or BFESS login cookies before warning about BDUSS', async (t) => {
   for (const cookieMode of ['partitioned', 'bfess']) {
     const { dom, window, jsdomErrors } = createDom('https://pan.baidu.com/s/1testSurl', baiduStub({ cookieMode }));

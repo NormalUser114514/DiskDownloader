@@ -20,6 +20,7 @@
 // @grant        GM_download
 // @grant        GM_registerMenuCommand
 // @grant        GM_cookie
+// @grant        GM_openInTab
 // @connect      pan.baidu.com
 // @connect      yun.baidu.com
 // @connect      pan.quark.cn
@@ -43,6 +44,8 @@
 
   const APP_NAME = '网盘下载助手';
   const APP_VERSION = '1.3.4';
+  const TAMPERMONKEY_SETTINGS_URL =
+    'chrome-extension://dhdgffkkebhmkfjojejmpbldmpobfkfo/options.html#nav=settings';
 
   // 夸克换链接口要求客户端 UA。
   const QUARK_CLIENT_UA =
@@ -2301,6 +2304,36 @@ lzma1/lib/index.js:
     return '脚本管理器的下载请求失败';
   }
 
+  function openTampermonkeyDownloadSettings() {
+    try {
+      GM_openInTab(TAMPERMONKEY_SETTINGS_URL, { active: true, insert: true, setParent: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function showGmDownloadError(error) {
+    const code = error && error.error ? String(error.error) : '';
+    if (code === 'not_whitelisted') {
+      const hint =
+        '无法启动浏览器下载。脚本管理器不允许下载这个文件扩展名。请点下方链接，在 Tampermonkey 设置页找到 Downloads → Whitelisted File Extensions，把 exe 加入白名单；然后回到本页，直接重新点击“浏览器下载”。';
+      if (typeof GM_openInTab === 'function' && !/\bFirefox\//i.test(navigator.userAgent || '')) {
+        showToast(hint, 'err', 0, {
+          label: '打开篡改猴下载设置',
+          onClick: () => {
+            if (openTampermonkeyDownloadSettings()) return;
+            showToast('未能自动打开设置页。请手动打开 Tampermonkey 设置 → Downloads → Whitelisted File Extensions，把 exe 加入白名单。', 'err', 0);
+          }
+        });
+      } else {
+        showToast(hint + ' 请手动打开 Tampermonkey 设置页。', 'err', 0);
+      }
+      return;
+    }
+    showToast('无法启动浏览器下载。' + browserDownloadErrorText(error), 'err', 6000);
+  }
+
   function triggerAnchorBrowserDownload(url, name) {
     try {
       const normalizedUrl = normalizeHttpUrl(url);
@@ -2333,9 +2366,7 @@ lzma1/lib/index.js:
         onload: () => {
           if (!quiet) showToast('浏览器下载完成：' + name, 'ok');
         },
-        onerror: (error) => {
-          showToast('无法启动浏览器下载。' + browserDownloadErrorText(error), 'err', 6000);
-        },
+        onerror: (error) => showGmDownloadError(error),
         ontimeout: () => {
           showToast('浏览器下载超时。', 'err', 6000);
         }
@@ -2708,6 +2739,12 @@ lzma1/lib/index.js:
     }
     .dd-toast.ok { background: var(--toast-ok); color: #fff; }
     .dd-toast.err { background: var(--toast-err); color: #fff; }
+    .dd-toast-link {
+      display: block; pointer-events: auto; margin-top: 5px; padding: 0;
+      border: 0; background: transparent; color: inherit; font: inherit; text-align: left;
+      text-decoration: underline; text-underline-offset: 2px; cursor: pointer;
+    }
+    .dd-toast-link:focus-visible { outline: 2px solid #fff; outline-offset: 2px; border-radius: 3px; }
     .dd-preview {
       position: absolute; inset: 0; z-index: 20; pointer-events: auto;
       display: flex; align-items: center; justify-content: center;
@@ -3182,20 +3219,41 @@ lzma1/lib/index.js:
     });
   }
 
-  function showToast(message, type = 'info', duration = 3200) {
+  function showToast(message, type = 'info', duration = 3200, action = null) {
     if (!ui) return;
     const element = ui.refs.toast;
-    if (toastTimer) clearTimeout(toastTimer);
-    element.textContent = String(message || '');
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    element.replaceChildren();
+    const textNode = document.createElement('span');
+    textNode.textContent = String(message || '');
+    element.appendChild(textNode);
+    if (action && action.label && typeof action.onClick === 'function') {
+      const actionButton = document.createElement('button');
+      actionButton.type = 'button';
+      actionButton.className = 'dd-toast-link';
+      actionButton.dataset.role = 'toast-link';
+      actionButton.textContent = String(action.label);
+      actionButton.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        action.onClick();
+      });
+      element.appendChild(actionButton);
+    }
     element.className = 'dd-toast' + (type === 'ok' ? ' ok' : type === 'err' ? ' err' : '');
     element.hidden = false;
     const currentText = element.textContent;
-    toastTimer = setTimeout(() => {
-      if (element.textContent === currentText) {
-        element.hidden = true;
-        element.className = 'dd-toast';
-      }
-    }, Math.max(1200, Number(duration) || 3200));
+    if (Number(duration) > 0) {
+      toastTimer = setTimeout(() => {
+        if (element.textContent === currentText) {
+          element.hidden = true;
+          element.className = 'dd-toast';
+        }
+      }, Math.max(1200, Number(duration) || 3200));
+    }
   }
 
   function setStatus(text) {
