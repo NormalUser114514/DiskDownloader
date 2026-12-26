@@ -731,6 +731,10 @@ test('Baidu flow: not_whitelisted GM_download error offers a Tampermonkey settin
   const { dom, window, jsdomErrors } = createDom('https://pan.baidu.com/s/1testSurl', baiduStub({ largeFid: '100' }));
   t.after(() => dom.window.close());
   const root = shadow(window);
+  Object.defineProperty(window.navigator, 'userAgent', {
+    configurable: true,
+    value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/144.0.0.0 Safari/537.36 Edg/144.0.0.0'
+  });
   root.querySelector('.dd-fab').click();
   await waitFor(() => root.querySelectorAll('.dd-row').length === 4, 'Baidu file rows');
   root.querySelector('[data-role="select-all"]').click();
@@ -772,7 +776,7 @@ test('Baidu flow: not_whitelisted GM_download error offers a Tampermonkey settin
   assert.match(link.textContent, /打开篡改猴下载设置/);
   link.click();
   assert.equal(opened.length, 1);
-  assert.equal(opened[0].url, 'chrome-extension://dhdgffkkebhmkfjojejmpbldmpobfkfo/options.html#nav=settings');
+  assert.equal(opened[0].url, 'extension://iikmkjmpaadaobahmlepeloendndfphd/options.html#nav=settings');
   assert.equal(opened[0].options && opened[0].options.active, true);
   await sleep(1400);
   assert.equal(toast.hidden, false, 'the guidance should remain visible while the user changes settings');

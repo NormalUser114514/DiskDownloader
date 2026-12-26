@@ -44,8 +44,9 @@
 
   const APP_NAME = '网盘下载助手';
   const APP_VERSION = '1.3.4';
-  const TAMPERMONKEY_SETTINGS_URL =
-    'chrome-extension://dhdgffkkebhmkfjojejmpbldmpobfkfo/options.html#nav=settings';
+  // Chrome Web Store 和 Microsoft Edge Add-ons 的 Tampermonkey 扩展 ID 不同。
+  const TAMPERMONKEY_CHROME_EXTENSION_ID = 'dhdgffkkebhmkfjojejmpbldmpobfkfo';
+  const TAMPERMONKEY_EDGE_EXTENSION_ID = 'iikmkjmpaadaobahmlepeloendndfphd';
 
   // 夸克换链接口要求客户端 UA。
   const QUARK_CLIENT_UA =
@@ -1230,6 +1231,7 @@
     buildBaiduTransferUrl,
     buildBaiduTransferBody,
     buildBaiduPcsDownloadUrl,
+    tampermonkeySettingsUrl,
     makeQuarkError,
     makeBaiduError,
     extractDlinkFromBaiduResponse,
@@ -2304,9 +2306,27 @@ lzma1/lib/index.js:
     return '脚本管理器的下载请求失败';
   }
 
+  function currentExtensionRuntimeId() {
+    try {
+      if (typeof chrome !== 'undefined' && chrome && chrome.runtime && chrome.runtime.id) {
+        return String(chrome.runtime.id);
+      }
+    } catch {
+      // ignore
+    }
+    return '';
+  }
+
+  function tampermonkeySettingsUrl(userAgent = navigator.userAgent || '', runtimeId = currentExtensionRuntimeId()) {
+    const isEdge = /(?:Edg|EdgA|EdgiOS)\//i.test(userAgent);
+    const detectedId = /^[a-p]{32}$/.test(String(runtimeId || '')) ? String(runtimeId) : '';
+    const extensionId = detectedId || (isEdge ? TAMPERMONKEY_EDGE_EXTENSION_ID : TAMPERMONKEY_CHROME_EXTENSION_ID);
+    return (isEdge ? 'extension://' : 'chrome-extension://') + extensionId + '/options.html#nav=settings';
+  }
+
   function openTampermonkeyDownloadSettings() {
     try {
-      GM_openInTab(TAMPERMONKEY_SETTINGS_URL, { active: true, insert: true, setParent: true });
+      GM_openInTab(tampermonkeySettingsUrl(), { active: true, insert: true, setParent: true });
       return true;
     } catch {
       return false;

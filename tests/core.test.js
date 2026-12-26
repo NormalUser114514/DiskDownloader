@@ -454,3 +454,24 @@ test('archive names recover GB18030 bytes after UTF-8 replacement characters', (
   assert.equal(core.recoverPreviewEntryName(garbled, gbk), 'GuitarPro安装说明.txt');
   assert.equal(core.recoverPreviewEntryName('Crack UZ1', Buffer.from('Crack UZ1')), 'Crack UZ1');
 });
+
+test('Tampermonkey settings URL matches the browser extension ID and scheme', () => {
+  const chromeUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/144.0.0.0 Safari/537.36';
+  const edgeUa = chromeUa + ' Edg/144.0.0.0';
+  assert.equal(
+    core.tampermonkeySettingsUrl(chromeUa, ''),
+    'chrome-extension://dhdgffkkebhmkfjojejmpbldmpobfkfo/options.html#nav=settings'
+  );
+  assert.equal(
+    core.tampermonkeySettingsUrl(edgeUa, ''),
+    'extension://iikmkjmpaadaobahmlepeloendndfphd/options.html#nav=settings'
+  );
+  assert.equal(
+    core.tampermonkeySettingsUrl(edgeUa, 'fcmfnpggmnlmfebfghbfnillijihnkoh'),
+    'extension://fcmfnpggmnlmfebfghbfnillijihnkoh/options.html#nav=settings'
+  );
+  assert.equal(
+    core.tampermonkeySettingsUrl(chromeUa, 'not-an-extension-id'),
+    'chrome-extension://dhdgffkkebhmkfjojejmpbldmpobfkfo/options.html#nav=settings'
+  );
+});
