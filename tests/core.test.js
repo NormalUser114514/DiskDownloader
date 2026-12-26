@@ -161,6 +161,41 @@ test('Baidu verify and download builders produce form bodies', () => {
   assert.equal(downloadUrl.searchParams.get('jsToken'), 'j');
 });
 
+test('Baidu large-file fallback builds create, transfer and legacy PCS requests', () => {
+  const createUrl = new URL(core.buildBaiduCreateUrl({ bdstoken: 'tok', logid: 'log' }));
+  assert.equal(createUrl.pathname, '/api/create');
+  assert.equal(createUrl.searchParams.get('a'), 'commit');
+  assert.equal(createUrl.searchParams.get('bdstoken'), 'tok');
+  assert.equal(createUrl.searchParams.get('logid'), 'log');
+  const createBody = new URLSearchParams(core.buildBaiduCreateBody('/DiskDownloader_Temp_1'));
+  assert.equal(createBody.get('path'), '/DiskDownloader_Temp_1');
+  assert.equal(createBody.get('isdir'), '1');
+  assert.equal(createBody.get('block_list'), '[]');
+
+  const transferUrl = new URL(core.buildBaiduTransferUrl({
+    shareId: '456',
+    shareUk: '123',
+    sekey: 'key',
+    bdstoken: 'tok',
+    logid: 'log'
+  }));
+  assert.equal(transferUrl.pathname, '/share/transfer');
+  assert.equal(transferUrl.searchParams.get('shareid'), '456');
+  assert.equal(transferUrl.searchParams.get('from'), '123');
+  assert.equal(transferUrl.searchParams.get('sekey'), 'key');
+  assert.equal(transferUrl.searchParams.get('ondup'), 'newcopy');
+  assert.equal(transferUrl.searchParams.get('async'), '1');
+  const transferBody = new URLSearchParams(core.buildBaiduTransferBody({ fid: '789', path: '/DiskDownloader_Temp_1' }));
+  assert.equal(transferBody.get('fsidlist'), '["789"]');
+  assert.equal(transferBody.get('path'), '/DiskDownloader_Temp_1');
+
+  const pcsUrl = new URL(core.buildBaiduPcsDownloadUrl('/DiskDownloader_Temp_1/视频.mp4'));
+  assert.equal(pcsUrl.origin + pcsUrl.pathname, 'https://d.pcs.baidu.com/rest/2.0/pcs/file');
+  assert.equal(pcsUrl.searchParams.get('method'), 'download');
+  assert.equal(pcsUrl.searchParams.get('app_id'), '250528');
+  assert.equal(pcsUrl.searchParams.get('path'), '/DiskDownloader_Temp_1/视频.mp4');
+});
+
 test('Baidu tplconfig URL carries 1-prefixed surl', () => {
   const url = new URL(core.buildBaiduTplConfigUrl({ surl: 'abc', bdstoken: 'tok', logid: 'log' }));
   assert.equal(url.pathname, '/share/tplconfig');
@@ -249,6 +284,10 @@ test('cookie helpers strip attributes and de-duplicate names', () => {
     { name: 'a', value: '1' },
     { name: 'b', value: 'two=2' }
   ]);
+  assert.equal(core.mergeCookieHeaders('BAIDUID=1', 'BDUSS=x; BAIDUID=2'), 'BAIDUID=1; BDUSS=x');
+  assert.equal(core.ensureBaiduSessionCookie('BAIDUID=1; BDUSS_BFESS=session'), 'BAIDUID=1; BDUSS_BFESS=session; BDUSS=session');
+  assert.equal(core.hasRequiredSessionCookie('baidu', 'BDUSS_BFESS=session'), true);
+  assert.equal(core.hasRequiredSessionCookie('baidu', 'BAIDUID=1'), false);
 });
 
 test('buildDownloadHeaders uses Quark client UA and keeps Cookie/Referer', () => {

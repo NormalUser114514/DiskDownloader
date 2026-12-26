@@ -184,7 +184,7 @@ function quarkStub({ downloadErrorCode = 0, legacyGopeedSettings = false } = {})
   `;
 }
 
-function baiduStub({ withZip = false } = {}) {
+function baiduStub({ withZip = false, cookieMode = 'full', largeFid = '' } = {}) {
   return `
     (() => {
       window.unsafeWindow = window;
@@ -192,16 +192,31 @@ function baiduStub({ withZip = false } = {}) {
       window.__fetchCalls = [];
       window.__clipboard = '';
       const withZip = ${withZip ? 'true' : 'false'};
+      const cookieMode = ${JSON.stringify(cookieMode)};
+      const largeFid = ${JSON.stringify(largeFid)};
       const previewZipBytes = withZip ? Uint8Array.from(atob('${withZip ? previewDemoBase64 : ''}'), (ch) => ch.charCodeAt(0)) : new Uint8Array(0);
       window.__settings = {
         commandShell: 'posix'
       };
-      const cookies = [
-        { name: 'BDUSS', value: 'bduss-test' },
-        { name: 'BAIDUID', value: 'BAIDUID123:FG=1' },
-        { name: 'STOKEN', value: 'stoken-test' },
-        { name: 'BDCLND', value: 'bdclnd-test' }
-      ];
+      const cookies = cookieMode === 'bfess'
+        ? [
+            { name: 'BDUSS_BFESS', value: 'bduss-bfess-test' },
+            { name: 'BAIDUID', value: 'BAIDUID123:FG=1' },
+            { name: 'STOKEN', value: 'stoken-test' },
+            { name: 'BDCLND', value: 'bdclnd-test' }
+          ]
+        : cookieMode === 'none'
+          ? [
+              { name: 'BAIDUID', value: 'BAIDUID123:FG=1' },
+              { name: 'STOKEN', value: 'stoken-test' },
+              { name: 'BDCLND', value: 'bdclnd-test' }
+            ]
+        : [
+            { name: 'BDUSS', value: 'bduss-test' },
+            { name: 'BAIDUID', value: 'BAIDUID123:FG=1' },
+            { name: 'STOKEN', value: 'stoken-test' },
+            { name: 'BDCLND', value: 'bdclnd-test' }
+          ];
       document.cookie = 'BDCLND=bdclnd-test; path=/';
       window.GM_getValue = (key, fallback) => (key in window.__settings ? window.__settings[key] : fallback);
       window.GM_setValue = (key, value) => { window.__settings[key] = value; };
@@ -213,7 +228,15 @@ function baiduStub({ withZip = false } = {}) {
         return { abort() {} };
       };
       window.GM_cookie = {
-        list: (details, callback) => setTimeout(() => callback(cookies, null), 0)
+        list: (details, callback) => {
+          window.__cookieCalls = window.__cookieCalls || [];
+          window.__cookieCalls.push(details || {});
+          const query = details || {};
+          const visible = cookieMode === 'partitioned' && !query.partitionKey && query.name !== 'BDUSS' && query.name !== 'BDUSS_BFESS'
+            ? cookies.filter((cookie) => cookie.name !== 'BDUSS' && cookie.name !== 'BDUSS_BFESS')
+            : cookies;
+          setTimeout(() => callback(visible, null), 0);
+        }
       };
       window.GM_xmlhttpRequest = (options) => {
         window.__gmCalls.push({
@@ -338,6 +361,9 @@ function baiduStub({ withZip = false } = {}) {
           const form = new URLSearchParams(String(init.body || ''));
           const fids = JSON.parse(form.get('fid_list') || '[]');
           const fid = fids[0];
+          if (largeFid && String(fid) === String(largeFid)) {
+            return json({ errno: 0, list: 'ENCRYPTED_TEST_LIST_STRING' });
+          }
           return json({
             errno: 0,
             list: [{
@@ -345,6 +371,26 @@ function baiduStub({ withZip = false } = {}) {
               server_filename: fileNames.get(fid) || fid,
               size: fileSizes.get(fid) || 1
             }]
+          });
+        }
+        if (parsed.pathname === '/api/create' && method === 'POST') {
+          const form = new URLSearchParams(String(init.body || ''));
+          window.__transferDir = form.get('path');
+          return json({ errno: 0 });
+        }
+        if (parsed.pathname === '/share/transfer' && method === 'POST') {
+          const form = new URLSearchParams(String(init.body || ''));
+          const fids = JSON.parse(form.get('fsidlist') || '[]');
+          const dest = form.get('path');
+          window.__transferParams = Object.fromEntries(parsed.searchParams);
+          window.__transferBody = { fsidlist: form.get('fsidlist'), path: dest };
+          return json({
+            errno: 0,
+            info: fids.map((fid) => ({
+              from_fs_id: fid,
+              to_fs_id: '9001',
+              to: dest.replace(/\\/+$/, '') + '/' + (fileNames.get(fid) || fid)
+            }))
           });
         }
         return json({ errno: 404, errmsg: 'No fetch mock for ' + parsed.pathname }, 404);
@@ -613,6 +659,116 @@ test('Baidu flow: scan folders, resolve files, carry full download headers', asy
   assert.equal(browserAnchors[0].referrerPolicy, 'unsafe-url');
   assert.equal(window.__gmDownloads.length, 0);
 
+  assert.deepEqual(jsdomErrors, []);
+});
+
+test('Baidu flow: a size-limited file falls back to temporary transfer and a personal PCS link', async (t) => {
+  const { dom, window, jsdomErrors } = createDom('https://pan.baidu.com/s/1testSurl', baiduStub({ largeFid: '100' }));
+  t.after(() => dom.window.close());
+  const root = shadow(window);
+  root.querySelector('.dd-fab').click();
+  await waitFor(() => root.querySelectorAll('.dd-row').length === 4, 'Baidu file rows');
+  root.querySelector('[data-role="select-all"]').click();
+  root.querySelector('[data-role="resolve"]').click();
+  await waitFor(
+    () => root.querySelectorAll('.dd-badge.ok').length === 3 && !root.querySelector('[data-role="footer"]').hidden,
+    'Baidu resolution with transfer fallback'
+  );
+
+  const createCall = window.__fetchCalls.find((call) => call.url.includes('/api/create') && call.method === 'POST');
+  assert.ok(createCall, 'temporary directory should be created');
+  const createUrl = new URL(createCall.url, 'https://pan.baidu.com');
+  assert.equal(createUrl.searchParams.get('a'), 'commit');
+  assert.equal(createUrl.searchParams.get('bdstoken'), 'bdstoken-test');
+  const createForm = new URLSearchParams(createCall.body);
+  const transferDir = createForm.get('path');
+  assert.match(transferDir, /^\/DiskDownloader_Temp_\d+$/);
+  assert.equal(createForm.get('isdir'), '1');
+  assert.equal(createForm.get('block_list'), '[]');
+
+  const transferCall = window.__fetchCalls.find((call) => call.url.includes('/share/transfer') && call.method === 'POST');
+  assert.ok(transferCall, 'large file should be transferred into the user netdisk');
+  const transferUrl = new URL(transferCall.url, 'https://pan.baidu.com');
+  assert.equal(transferUrl.searchParams.get('shareid'), '456');
+  assert.equal(transferUrl.searchParams.get('from'), '123');
+  assert.equal(transferUrl.searchParams.get('sekey'), 'bdclnd-test');
+  assert.equal(transferUrl.searchParams.get('ondup'), 'newcopy');
+  assert.equal(transferUrl.searchParams.get('async'), '1');
+  assert.equal(transferUrl.searchParams.get('bdstoken'), 'bdstoken-test');
+  const transferForm = new URLSearchParams(transferCall.body);
+  assert.equal(transferForm.get('fsidlist'), '["100"]');
+  assert.equal(transferForm.get('path'), transferDir);
+  assert.match(text(window, '[data-role="toast"]'), /已临时转存到“我的网盘”/);
+
+  window.__anchorClicks = 0;
+  window.HTMLAnchorElement.prototype.click = function captureAnchor() {
+    window.__anchorClicks += 1;
+  };
+  const transferredRow = findRow(window, (row) => row.querySelector('.dd-name')?.textContent === '视频.mp4');
+  transferredRow.querySelector('[data-action="browser-download"]').click();
+  assert.equal(window.__anchorClicks, 0, 'temporary transfer links should not use a browser-UA anchor');
+  assert.equal(window.__gmDownloads.length, 1);
+  const download = window.__gmDownloads[0];
+  const downloadUrl = new URL(download.url);
+  assert.equal(downloadUrl.origin + downloadUrl.pathname, 'https://d.pcs.baidu.com/rest/2.0/pcs/file');
+  assert.equal(downloadUrl.searchParams.get('method'), 'download');
+  assert.equal(downloadUrl.searchParams.get('app_id'), '250528');
+  assert.equal(downloadUrl.searchParams.get('path'), transferDir + '/视频.mp4');
+  assert.equal(download.name, '视频.mp4');
+  assert.equal(download.headers['User-Agent'], 'pan.baidu.com');
+  assert.equal(download.headers.Referer, 'https://pan.baidu.com/disk/home');
+  assert.equal(download.headers.Cookie, undefined, 'GM_download should use the browser cookie store for the transferred link');
+
+  const curlRow = findRow(window, (row) => row.querySelector('.dd-name')?.textContent === '视频.mp4');
+  curlRow.querySelector('[data-action="curl"]').click();
+  assert.match(window.__clipboard, /User-Agent: pan\.baidu\.com/);
+  assert.match(window.__clipboard, /Cookie: .*BDUSS=bduss-test/);
+  assert.match(window.__clipboard, /d\.pcs\.baidu\.com\/rest\/2\.0\/pcs\/file/);
+  assert.deepEqual(jsdomErrors, []);
+});
+
+test('Baidu flow: reads partitioned or BFESS login cookies before warning about BDUSS', async (t) => {
+  for (const cookieMode of ['partitioned', 'bfess']) {
+    const { dom, window, jsdomErrors } = createDom('https://pan.baidu.com/s/1testSurl', baiduStub({ cookieMode }));
+    t.after(() => dom.window.close());
+
+    shadow(window).querySelector('.dd-fab').click();
+    await waitFor(() => shadow(window).querySelectorAll('.dd-row').length === 4, 'Baidu file rows for ' + cookieMode);
+    shadow(window).querySelector('[data-role="select-all"]').click();
+    shadow(window).querySelector('[data-role="resolve"]').click();
+    await waitFor(
+      () => shadow(window).querySelectorAll('.dd-badge.ok').length === 3 && !shadow(window).querySelector('[data-role="footer"]').hidden,
+      'Baidu resolution for ' + cookieMode
+    );
+    assert.equal(text(window, '[data-role="warn-box"]').includes('未读取到百度的关键 Cookie'), false);
+    const curlRow = findRow(window, (row) => row.querySelector('[data-action="curl"]'));
+    curlRow.querySelector('[data-action="curl"]').click();
+    await waitFor(() => /BDUSS=/.test(window.__clipboard), 'Baidu curl cookie for ' + cookieMode);
+    assert.deepEqual(jsdomErrors, []);
+  }
+});
+
+test('Baidu flow: without readable HttpOnly cookies, a logged-in page still explains and transfers large files', async (t) => {
+  const { dom, window, jsdomErrors } = createDom(
+    'https://pan.baidu.com/s/1testSurl',
+    baiduStub({ cookieMode: 'none', largeFid: '100' })
+  );
+  t.after(() => dom.window.close());
+  const root = shadow(window);
+  root.querySelector('.dd-fab').click();
+  await waitFor(() => root.querySelectorAll('.dd-row').length === 4, 'Baidu file rows without HttpOnly cookies');
+  root.querySelector('[data-role="select-all"]').click();
+  root.querySelector('[data-role="resolve"]').click();
+  await waitFor(
+    () => root.querySelectorAll('.dd-badge.ok').length === 3 && !root.querySelector('[data-role="footer"]').hidden,
+    'Baidu resolution without readable HttpOnly cookies'
+  );
+  const notices = text(window, '[data-role="warn-box"]');
+  assert.match(notices, /未能读取 HttpOnly 的 BDUSS/);
+  assert.match(notices, /浏览器解析和大文件转存会沿用当前登录态/);
+  assert.equal(notices.includes('未读取到百度的关键 Cookie'), false);
+  assert.ok(window.__fetchCalls.some((call) => call.url.includes('/share/transfer')));
+  assert.match(text(window, '[data-role="toast"]'), /已临时转存到“我的网盘”/);
   assert.deepEqual(jsdomErrors, []);
 });
 

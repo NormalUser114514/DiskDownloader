@@ -667,6 +667,49 @@
     return body.toString();
   }
 
+  function buildBaiduCreateUrl({ bdstoken = '', logid = '' } = {}) {
+    return buildUrl(BAIDU_ORIGIN + '/api/create', baiduWebParams({
+      a: 'commit',
+      bdstoken,
+      logid
+    }));
+  }
+
+  function buildBaiduCreateBody(path) {
+    const body = new URLSearchParams();
+    body.set('path', String(path));
+    body.set('isdir', '1');
+    body.set('block_list', '[]');
+    return body.toString();
+  }
+
+  function buildBaiduTransferUrl({ shareId, shareUk, sekey = '', bdstoken = '', logid = '' }) {
+    return buildUrl(BAIDU_ORIGIN + '/share/transfer', baiduWebParams({
+      shareid: String(shareId),
+      from: String(shareUk),
+      sekey: String(sekey || ''),
+      ondup: 'newcopy',
+      async: '1',
+      bdstoken,
+      logid
+    }));
+  }
+
+  function buildBaiduTransferBody({ fid, path }) {
+    const body = new URLSearchParams();
+    body.set('fsidlist', JSON.stringify([String(fid)]));
+    body.set('path', String(path));
+    return body.toString();
+  }
+
+  function buildBaiduPcsDownloadUrl(path) {
+    return buildUrl('https://d.pcs.baidu.com/rest/2.0/pcs/file', {
+      method: 'download',
+      app_id: '250528',
+      path: String(path || '')
+    });
+  }
+
   // ==========================================================================
   // 响应解析 / 错误映射
   // ==========================================================================
@@ -797,6 +840,28 @@
   function getCookieValue(header, name) {
     const found = cookieHeaderToEntries(header).find((entry) => entry.name === name);
     return found ? found.value : '';
+  }
+
+  function mergeCookieHeaders(...headers) {
+    const cookies = [];
+    for (const header of headers) cookies.push(...cookieHeaderToEntries(header));
+    return cookiesToHeader(cookies);
+  }
+
+  function ensureBaiduSessionCookie(header) {
+    const current = String(header || '');
+    if (getCookieValue(current, 'BDUSS')) return current;
+    const fallback = getCookieValue(current, 'BDUSS_BFESS');
+    if (!fallback) return current;
+    return current ? current + '; BDUSS=' + fallback : 'BDUSS=' + fallback;
+  }
+
+  function hasRequiredSessionCookie(platform, header) {
+    if (platform === 'quark') return Boolean(getCookieValue(header, '__puus'));
+    if (platform === 'baidu') {
+      return Boolean(getCookieValue(header, 'BDUSS') || getCookieValue(header, 'BDUSS_BFESS'));
+    }
+    return Boolean(header);
   }
 
   function buildDownloadHeaders(platform, { cookie = '', referer = '', userAgent = '' } = {}) {
@@ -1157,6 +1222,11 @@
     buildBaiduTemplateVariableUrl,
     buildBaiduDownloadUrl,
     buildBaiduDownloadBody,
+    buildBaiduCreateUrl,
+    buildBaiduCreateBody,
+    buildBaiduTransferUrl,
+    buildBaiduTransferBody,
+    buildBaiduPcsDownloadUrl,
     makeQuarkError,
     makeBaiduError,
     extractDlinkFromBaiduResponse,
@@ -1167,6 +1237,9 @@
     cookiesToHeader,
     cookieHeaderToEntries,
     getCookieValue,
+    mergeCookieHeaders,
+    ensureBaiduSessionCookie,
+    hasRequiredSessionCookie,
     buildDownloadHeaders,
     base64EncodeUtf8,
     buildBaiduLogId,
@@ -1490,65 +1563,123 @@ lzma1/lib/index.js:
     }
   }
 
-  function gmCookieList(url) {
+  function getCookieListApi() {
+    try {
+      if (typeof GM_cookie !== 'undefined' && GM_cookie && typeof GM_cookie.list === 'function') {
+        return GM_cookie.list.bind(GM_cookie);
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      if (typeof GM !== 'undefined' && GM && GM.cookie && typeof GM.cookie.list === 'function') {
+        return GM.cookie.list.bind(GM.cookie);
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  function gmCookieList(details) {
     return new Promise((resolve) => {
       let finished = false;
       const finish = (value) => {
         if (finished) return;
         finished = true;
-        resolve(Array.isArray(value) ? value : null);
+        resolve(Array.isArray(value) ? value : []);
       };
-      let cookieApi;
-      try {
-        cookieApi = typeof GM_cookie !== 'undefined' ? GM_cookie : null;
-      } catch {
-        cookieApi = null;
-      }
-      if (!cookieApi || typeof cookieApi.list !== 'function') {
-        finish(null);
+      const listCookies = getCookieListApi();
+      if (!listCookies) {
+        finish([]);
         return;
       }
-      const timer = setTimeout(() => finish(null), 1500);
-      const callback = (cookies) => {
+      const timer = setTimeout(() => finish([]), 2500);
+      const accept = (cookies, error) => {
+        if (error || !Array.isArray(cookies)) return;
         clearTimeout(timer);
         finish(cookies);
       };
       try {
-        const maybePromise = cookieApi.list({ url }, callback);
+        const maybePromise = listCookies(details || {}, accept);
         if (maybePromise && typeof maybePromise.then === 'function') {
-          maybePromise.then(callback).catch(() => finish(null));
+          maybePromise.then((cookies) => accept(cookies, null)).catch(() => {});
         }
       } catch {
         clearTimeout(timer);
-        finish(null);
+        finish([]);
       }
     });
   }
 
-  async function collectCookieHeader(platform) {
-    let cookies = [];
-    const urls = platform === 'quark'
-      ? ['https://pan.quark.cn/', 'https://drive-pc.quark.cn/']
-      : ['https://pan.baidu.com/'];
-    for (const url of urls) {
-      const list = await gmCookieList(url);
-      if (list && list.length) cookies = cookies.concat(list);
+  function cookieQueriesFor(platform) {
+    const pageUrl = (() => {
+      try {
+        return String(location.href || '').split('#')[0];
+      } catch {
+        return '';
+      }
+    })();
+    if (platform === 'quark') {
+      return [
+        pageUrl ? { url: pageUrl, partitionKey: {} } : null,
+        { url: 'https://pan.quark.cn/', partitionKey: {} },
+        { url: 'https://drive-pc.quark.cn/', partitionKey: {} },
+        { name: '__puus', partitionKey: {} },
+        { name: '__puus' },
+        { partitionKey: {} }
+      ].filter(Boolean);
     }
-    if (cookies.length) {
-      return { header: cookiesToHeader(cookies), source: 'gm' };
-    }
+    return [
+      pageUrl ? { url: pageUrl, partitionKey: {} } : null,
+      { url: 'https://pan.baidu.com/', partitionKey: {} },
+      { name: 'BDUSS', partitionKey: {} },
+      { name: 'BDUSS' },
+      { name: 'BDUSS_BFESS', partitionKey: {} },
+      { name: 'BDUSS_BFESS' },
+      { domain: '.baidu.com', partitionKey: {} },
+      { domain: '.baidu.com', name: 'BDUSS' },
+      { partitionKey: {} }
+    ].filter(Boolean);
+  }
+
+  function readDocumentCookieHeader() {
     try {
-      return { header: String(document.cookie || ''), source: 'document' };
+      return String(document.cookie || '');
     } catch {
-      return { header: '', source: 'none' };
+      return '';
     }
   }
 
-  function credentialWarningFor(platform, cookieHeader) {
+  async function collectCookieHeader(platform) {
+    const collected = [];
+    let usedGm = false;
+    for (const details of cookieQueriesFor(platform)) {
+      const list = await gmCookieList(details);
+      if (!list.length) continue;
+      usedGm = true;
+      collected.push(...list);
+      const merged = platform === 'baidu'
+        ? ensureBaiduSessionCookie(mergeCookieHeaders(cookiesToHeader(collected), readDocumentCookieHeader()))
+        : mergeCookieHeaders(cookiesToHeader(collected), readDocumentCookieHeader());
+      if (hasRequiredSessionCookie(platform, merged) && collected.length > 1) break;
+    }
+    const header = platform === 'baidu'
+      ? ensureBaiduSessionCookie(mergeCookieHeaders(cookiesToHeader(collected), readDocumentCookieHeader()))
+      : mergeCookieHeaders(cookiesToHeader(collected), readDocumentCookieHeader());
+    if (header) return { header, source: usedGm ? 'gm' : 'document' };
+    return { header: '', source: 'none' };
+  }
+
+  function credentialWarningFor(platform, cookieHeader, context) {
     if (platform === 'quark' && !getCookieValue(cookieHeader, '__puus')) {
       return '未读取到夸克的关键 Cookie（__puus）。下载直链可能返回 401/403；请使用支持 GM_cookie 的脚本管理器，或在下载器中手动补全 Cookie。';
     }
-    if (platform === 'baidu' && !getCookieValue(cookieHeader, 'BDUSS')) {
+    if (platform === 'baidu' && !hasRequiredSessionCookie('baidu', cookieHeader)) {
+      const loggedIn = context && (context.authenticated === true || context.loginState === 1);
+      if (loggedIn) {
+        return '未能读取 HttpOnly 的 BDUSS：浏览器解析和大文件转存会沿用当前登录态，通常不受影响；但复制的 cURL / aria2c 可能缺少登录 Cookie，请使用 Tampermonkey Beta，或在下载器里手动补全 Cookie。';
+      }
       return '未读取到百度的关键 Cookie（BDUSS）。下载直链可能返回 403；请使用支持 GM_cookie 的脚本管理器，或在下载器中手动补全 Cookie。';
     }
     return '';
@@ -1928,6 +2059,66 @@ lzma1/lib/index.js:
     return { sign, timestamp, jsToken, logid, fetchedAt };
   }
 
+  async function transferBaiduNodeToOwnDisk(node, ctx, headers) {
+    if (!ctx || !ctx.bdstoken) {
+      throw new AppError('该文件超过百度分享页直链限制。自动转存需要有效的百度网盘登录状态，请登录后刷新页面重试。', {
+        code: 'transfer-login',
+        fatal: true
+      });
+    }
+    const logid = buildBaiduLogId(headers.Cookie || '');
+    let dir = ctx.transferDir || '';
+    if (!dir) {
+      dir = '/DiskDownloader_Temp_' + Date.now();
+      const createResponse = await baiduRequestJson({
+        url: buildBaiduCreateUrl({ bdstoken: ctx.bdstoken, logid }),
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'X-Requested-With': 'XMLHttpRequest'
+        },
+        body: buildBaiduCreateBody(dir)
+      });
+      if (Number(createResponse.errno) !== 0) throw makeBaiduError(createResponse, 'create');
+      ctx.transferDir = dir;
+    }
+
+    const transferResponse = await baiduRequestJson({
+      url: buildBaiduTransferUrl({
+        shareId: ctx.shareId,
+        shareUk: ctx.shareUk,
+        sekey: ctx.sekey || '',
+        bdstoken: ctx.bdstoken,
+        logid
+      }),
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Requested-With': 'XMLHttpRequest'
+      },
+      body: buildBaiduTransferBody({ fid: node.fid, path: dir })
+    });
+    if (Number(transferResponse.errno) !== 0) throw makeBaiduError(transferResponse, 'transfer');
+
+    const savedItems = [];
+    if (Array.isArray(transferResponse.info)) savedItems.push(...transferResponse.info);
+    if (transferResponse.extra && Array.isArray(transferResponse.extra.list)) savedItems.push(...transferResponse.extra.list);
+    const saved = savedItems.find((item) => item && String(item.from_fs_id || '') === String(node.fid)) || savedItems[0] || null;
+    const remotePath = String(
+      (saved && (saved.to || saved.to_path)) || dir.replace(/\/+$/, '') + '/' + String(node.name || '')
+    );
+
+    return {
+      url: buildBaiduPcsDownloadUrl(remotePath),
+      headers: {
+        ...headers,
+        'User-Agent': 'pan.baidu.com',
+        Referer: 'https://pan.baidu.com/disk/home'
+      },
+      remotePath
+    };
+  }
+
   async function resolveQuarkNodes(fileNodes, ctx, headers, hooks) {
     const total = fileNodes.length;
     let done = 0;
@@ -2029,8 +2220,24 @@ lzma1/lib/index.js:
             sekey: ctx.sekey || ''
           })
         });
-        const parsed = parseBaiduDownloadResponse(response);
-        setNodeResolved(node, parsed.url, headers);
+        let parsed;
+        try {
+          parsed = parseBaiduDownloadResponse(response);
+        } catch (error) {
+          if (!error || error.code !== 'too-large') throw error;
+          const fallback = await transferBaiduNodeToOwnDisk(node, ctx, headers);
+          parsed = {
+            url: fallback.url,
+            headers: fallback.headers,
+            preferGmDownload: true,
+            transferPath: fallback.remotePath
+          };
+        }
+        setNodeResolved(node, parsed.url, parsed.headers || headers);
+        if (parsed.preferGmDownload) {
+          node.result.preferGmDownload = true;
+          node.result.transferPath = parsed.transferPath || '';
+        }
         successCount += 1;
       } catch (error) {
         const authenticated = ctx.authenticated === true || ctx.loginState === 1;
@@ -2156,6 +2363,14 @@ lzma1/lib/index.js:
     for (const [key, value] of Object.entries(node.result.headers || {})) {
       const cleaned = sanitizeHeaderValue(value);
       if (cleaned) headers[key] = cleaned;
+    }
+
+    if (node.result.preferGmDownload) {
+      const gmHeaders = { ...headers };
+      delete gmHeaders.Cookie;
+      if (startGmBrowserDownload(url, name, gmHeaders, quiet)) return true;
+      if (!quiet) showToast('该文件已转存到你的网盘；下载它需要脚本管理器提供 GM_download 能力。', 'err', 6500);
+      return false;
     }
 
     // 先走页面里的真实下载，浏览器绑定的下载器才能拦截并弹出窗口。
@@ -3606,7 +3821,7 @@ lzma1/lib/index.js:
     }
     if (runId !== state.resolveRunId) return;
     state.cookieSource = cookieInfo.source;
-    state.credentialWarning = credentialWarningFor(state.platform, cookieInfo.header);
+    state.credentialWarning = credentialWarningFor(state.platform, cookieInfo.header, state.context);
     if (state.platform === 'baidu' && state.context && !state.context.sekey) {
       state.context.sekey = decodeSekey(getCookieValue(cookieInfo.header, 'BDCLND'));
     }
@@ -3656,12 +3871,22 @@ lzma1/lib/index.js:
         refreshCredentialHint();
         const success = selected.filter((node) => node.result && node.result.url).length;
         const failed = selected.filter((node) => node.status === 'error').length;
+        const transferred = state.context && state.context.transferDir
+          ? selected.filter((node) => node.result && node.result.preferGmDownload).length
+          : 0;
         if (failure) {
           showToast('解析中断：' + failure.message, 'err', 7000);
         } else if (wasCancelled) {
           showToast('已停止。当前已解析 ' + success + ' 个文件。', 'info', 4000);
         } else if (failed) {
           showToast('解析完成：成功 ' + success + ' 个，失败 ' + failed + ' 个。', 'info', 5000);
+        } else if (transferred) {
+          showToast(
+            '解析完成：' + success + ' 个文件。其中 ' + transferred + ' 个已临时转存到“我的网盘” ' +
+              state.context.transferDir + '，下载完成后可手动删除。',
+            'ok',
+            8000
+          );
         } else {
           showToast('解析完成：' + success + ' 个文件。', 'ok');
         }
@@ -5351,7 +5576,7 @@ lzma1/lib/index.js:
       cookieInfo = { header: '', source: 'none' };
     }
     state.cookieSource = cookieInfo.source;
-    state.credentialWarning = credentialWarningFor(state.platform, cookieInfo.header);
+    state.credentialWarning = credentialWarningFor(state.platform, cookieInfo.header, state.context);
     if (state.platform === 'baidu' && state.context && !state.context.sekey) {
       state.context.sekey = decodeSekey(getCookieValue(cookieInfo.header, 'BDCLND'));
     }
