@@ -225,7 +225,10 @@ function baiduStub({ withZip = false, cookieMode = 'full', largeFid = '' } = {})
       window.__gmDownloads = [];
       window.GM_download = (options) => {
         window.__gmDownloads.push({ url: options.url, name: options.name, headers: options.headers, saveAs: options.saveAs, conflictAction: options.conflictAction });
-        return { abort() {} };
+        if (typeof options.onprogress === 'function') {
+          setTimeout(() => options.onprogress({ loaded: 1, total: 2 }), 0);
+        }
+        return { abort() { window.__gmAborted = (window.__gmAborted || 0) + 1; } };
       };
       window.GM_cookie = {
         list: (details, callback) => {
@@ -718,12 +721,105 @@ test('Baidu flow: a size-limited file falls back to temporary transfer and a per
   assert.equal(download.headers['User-Agent'], 'pan.baidu.com');
   assert.equal(download.headers.Referer, 'https://pan.baidu.com/disk/home');
   assert.equal(download.headers.Cookie, undefined, 'GM_download should use the browser cookie store for the transferred link');
+  await sleep(2200);
+  assert.equal(
+    window.__gmCalls.filter((call) => String(call.url).includes('/rest/2.0/pcs/file')).length,
+    0,
+    'a GM_download that reports progress should not start the blob fallback'
+  );
 
   const curlRow = findRow(window, (row) => row.querySelector('.dd-name')?.textContent === '视频.mp4');
   curlRow.querySelector('[data-action="curl"]').click();
   assert.match(window.__clipboard, /User-Agent: pan\.baidu\.com/);
   assert.match(window.__clipboard, /Cookie: .*BDUSS=bduss-test/);
   assert.match(window.__clipboard, /d\.pcs\.baidu\.com\/rest\/2\.0\/pcs\/file/);
+  assert.deepEqual(jsdomErrors, []);
+});
+
+test('Baidu flow: a silent GM_download falls back to a blob saved by the browser', async (t) => {
+  const { dom, window, jsdomErrors } = createDom('https://pan.baidu.com/s/1testSurl', baiduStub({ largeFid: '100' }));
+  t.after(() => dom.window.close());
+  const root = shadow(window);
+  root.querySelector('.dd-fab').click();
+  await waitFor(() => root.querySelectorAll('.dd-row').length === 4, 'Baidu file rows');
+  root.querySelector('[data-role="select-all"]').click();
+  root.querySelector('[data-role="resolve"]').click();
+  await waitFor(
+    () => root.querySelectorAll('.dd-badge.ok').length === 3 && !root.querySelector('[data-role="footer"]').hidden,
+    'Baidu resolution before silent download'
+  );
+
+  const anchors = [];
+  window.HTMLAnchorElement.prototype.click = function captureSavedFile() {
+    anchors.push({ href: this.href, download: this.getAttribute('download') });
+  };
+  const created = [];
+  const revoked = [];
+  window.URL.createObjectURL = (blob) => {
+    const token = 'blob:https://pan.baidu.com/' + created.length + '-' + blob.size;
+    created.push(blob);
+    return token;
+  };
+  window.URL.revokeObjectURL = (url) => revoked.push(url);
+  window.__blobRequests = [];
+  window.GM_xmlhttpRequest = (options) => {
+    window.__blobRequests.push(options);
+    return { abort() { options.aborted = true; } };
+  };
+  window.GM_download = (options) => {
+    window.__gmDownloads.push(options);
+    return { abort() { window.__gmAborted = (window.__gmAborted || 0) + 1; } };
+  };
+
+  const row = findRow(window, (item) => item.querySelector('.dd-name')?.textContent === '视频.mp4');
+  row.querySelector('[data-action="browser-download"]').click();
+  assert.equal(window.__gmDownloads.length, 1);
+  assert.equal(window.__gmDownloads[0].headers.Cookie, undefined);
+  assert.equal(window.__gmDownloads[0].headers['User-Agent'], 'pan.baidu.com');
+  assert.equal(anchors.length, 0, 'a silent manager download must not pretend the file was saved');
+
+  await waitFor(() => window.__blobRequests.length === 1, 'blob fallback after silent GM_download', 4000);
+  assert.equal(window.__gmAborted, 1, 'the silent GM_download should be aborted before the fallback');
+  const request = window.__blobRequests[0];
+  const requestUrl = new URL(request.url);
+  assert.equal(request.method, 'GET');
+  assert.equal(request.responseType, 'blob');
+  assert.equal(request.anonymous, false);
+  assert.equal(request.headers.Cookie, undefined);
+  assert.equal(request.headers['User-Agent'], 'pan.baidu.com');
+  assert.equal(request.headers.Referer, 'https://pan.baidu.com/disk/home');
+  assert.equal(requestUrl.searchParams.get('method'), 'download');
+  assert.equal(requestUrl.searchParams.get('path').endsWith('/视频.mp4'), true);
+  assert.match(text(window, '[data-role="toast"]'), /改为直接拉取并保存：视频\.mp4/);
+
+  const payload = new window.Blob([new Uint8Array(8192)], { type: 'application/octet-stream' });
+  request.onprogress({ loaded: 4096, total: 8192 });
+  assert.match(text(window, '[data-role="toast"]'), /正在拉取文件：视频\.mp4 50%/);
+  request.onload({
+    status: 200,
+    response: payload,
+    responseHeaders: 'content-type: application/octet-stream\r\ncontent-length: 8192',
+    finalUrl: request.url
+  });
+  assert.equal(anchors.length, 1);
+  assert.equal(anchors[0].href, 'blob:https://pan.baidu.com/0-8192');
+  assert.equal(anchors[0].download, '视频.mp4');
+  assert.match(text(window, '[data-role="toast"]'), /已交给浏览器下载：视频\.mp4/);
+
+  const bad = findRow(window, (item) => item.querySelector('.dd-name')?.textContent === '视频.mp4');
+  window.__blobRequests.length = 0;
+  anchors.length = 0;
+  window.GM_download = () => ({ abort() {} });
+  bad.querySelector('[data-action="browser-download"]').click();
+  await waitFor(() => window.__blobRequests.length === 1, 'second queued blob request', 4000);
+  window.__blobRequests[0].onload({
+    status: 403,
+    response: new window.Blob(['denied'], { type: 'text/html' }),
+    responseHeaders: 'content-type: text/html',
+    finalUrl: window.__blobRequests[0].url
+  });
+  assert.equal(anchors.length, 0, 'an HTML error page must not be saved as the file');
+  assert.match(text(window, '[data-role="toast"]'), /没有返回文件内容|HTTP 403/);
   assert.deepEqual(jsdomErrors, []);
 });
 
@@ -756,6 +852,7 @@ test('Baidu flow: not_whitelisted GM_download error offers a Tampermonkey settin
   };
   const succeedDownload = (options) => {
     window.__gmDownloadAttempt = options;
+    setTimeout(() => options.onprogress && options.onprogress({ loaded: 1, total: 2 }), 0);
     return { abort() {} };
   };
   window.GM_download = failDownload;

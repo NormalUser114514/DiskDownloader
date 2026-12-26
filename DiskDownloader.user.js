@@ -68,7 +68,9 @@
     quarkResolveBatchSize: 15,
     baiduSignTtlMs: 5 * 60 * 1000,
     requestTimeoutMs: 30000,
-    baiduShareDirectSoftLimit: 20
+    baiduShareDirectSoftLimit: 20,
+    gmDownloadSilentMs: 2000,
+    transferredDownloadStallMs: 60000
   };
 
   const BAIDU_ERROR_MESSAGES = {
@@ -2375,23 +2377,182 @@ lzma1/lib/index.js:
     }
   }
 
-  function startGmBrowserDownload(url, name, headers, quiet) {
-    if (typeof GM_download !== 'function') return false;
+  function responseHeaderValue(headers, name) {
+    const source = String(headers || '');
+    const pattern = new RegExp('^' + String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*:\\s*(.*)$', 'im');
+    const match = source.match(pattern);
+    return match ? match[1].trim() : '';
+  }
+
+  function transferredPayloadError(response, blob, expectedSize) {
+    const status = Number(response && response.status) || 0;
+    if (status !== 200 && status !== 206) return '网盘返回 HTTP ' + (status || '?') + '，没有开始保存文件。';
+    const headerType = responseHeaderValue(response && response.responseHeaders, 'content-type').toLowerCase();
+    const blobType = String((blob && blob.type) || '').toLowerCase();
+    const type = headerType || blobType;
+    if (type.includes('text/html') || type.includes('application/json') || type.includes('text/plain')) {
+      return '网盘没有返回文件内容。请确认账号仍登录，然后重新解析再下载。';
+    }
+    const size = Number(blob && blob.size) || 0;
+    if (!size) return '网盘返回了空文件。';
+    if (expectedSize >= 1024 * 1024 && size < 4096) return '网盘返回的内容和文件大小不符，没有保存到本地。';
+    return '';
+  }
+
+  function saveBlobDownload(blob, name) {
+    if (!blob || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return false;
+    let objectUrl = '';
     try {
-      GM_download({
+      objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = name;
+      anchor.rel = 'noopener';
+      anchor.style.display = 'none';
+      (document.body || document.documentElement).appendChild(anchor);
+      anchor.click();
+      setTimeout(() => anchor.remove(), 1000);
+      return true;
+    } catch {
+      if (objectUrl) {
+        try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
+      }
+      return false;
+    } finally {
+      if (objectUrl) {
+        const urlToRevoke = objectUrl;
+        setTimeout(() => {
+          try { URL.revokeObjectURL(urlToRevoke); } catch { /* ignore */ }
+        }, 180000);
+      }
+    }
+  }
+
+  function enqueueTransferredBlobDownload(job) {
+    transferredDownloadQueue.push(job);
+    drainTransferredDownloads();
+  }
+
+  function drainTransferredDownloads() {
+    if (transferredDownloadActive) return;
+    const job = transferredDownloadQueue.shift();
+    if (!job) return;
+    transferredDownloadActive = true;
+    runTransferredBlobDownload(job).finally(() => {
+      transferredDownloadActive = false;
+      drainTransferredDownloads();
+    });
+  }
+
+  function runTransferredBlobDownload(job) {
+    const name = job.name;
+    const headers = {};
+    for (const [key, value] of Object.entries(job.headers || {})) {
+      if (/^cookie$/i.test(key)) continue;
+      const cleaned = sanitizeHeaderValue(value);
+      if (cleaned) headers[key] = cleaned;
+    }
+    return new Promise((resolve) => {
+      if (typeof GM_xmlhttpRequest !== 'function') {
+        showToast('无法启动浏览器下载。当前脚本管理器不能拉取已转存的文件。', 'err', 6500);
+        resolve(false);
+        return;
+      }
+      let settled = false;
+      let request = null;
+      let stallTimer = null;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        if (stallTimer) clearTimeout(stallTimer);
+        resolve(ok);
+      };
+      const fail = (message) => {
+        try { if (request && request.abort) request.abort(); } catch { /* ignore */ }
+        showToast('无法启动浏览器下载。' + message, 'err', 7000);
+        finish(false);
+      };
+      const armStall = () => {
+        if (stallTimer) clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => fail('下载长时间没有进度，已停止。'), LIMITS.transferredDownloadStallMs);
+      };
+      showToast('脚本管理器没有开始下载，改为直接拉取并保存：' + name, 'info', 4000);
+      try {
+        request = GM_xmlhttpRequest({
+          method: 'GET',
+          url: job.url,
+          headers,
+          responseType: 'blob',
+          anonymous: false,
+          onprogress: (event) => {
+            armStall();
+            const loaded = Number(event && event.loaded) || 0;
+            const total = Number(event && event.total) || Number(job.expectedSize) || 0;
+            if (total > 0) {
+              const percent = Math.max(0, Math.min(100, Math.round((loaded / total) * 100)));
+              showToast('正在拉取文件：' + name + ' ' + percent + '%', 'info', 0);
+            } else if (loaded > 0) {
+              showToast('正在拉取文件：' + name + ' ' + formatBytes(loaded), 'info', 0);
+            }
+          },
+          onload: (response) => {
+            const blob = response && (response.response || response.responseBlob);
+            const problem = transferredPayloadError(response, blob, Number(job.expectedSize) || 0);
+            if (problem) {
+              fail(problem);
+              return;
+            }
+            if (!saveBlobDownload(blob, name)) {
+              fail('浏览器没能保存已拉取的文件。');
+              return;
+            }
+            showToast('已交给浏览器下载：' + name, 'ok', 5000);
+            finish(true);
+          },
+          onerror: () => fail('拉取已转存文件失败，请检查网络或 @connect 权限。'),
+          ontimeout: () => fail('拉取已转存文件超时。'),
+          onabort: () => finish(false)
+        });
+        armStall();
+      } catch (error) {
+        fail(error && error.message ? error.message : '无法拉取已转存的文件。');
+      }
+    });
+  }
+
+  function startGmBrowserDownload(url, name, headers, quiet, hooks = {}) {
+    if (typeof GM_download !== 'function') return false;
+    let observed = false;
+    let handle = null;
+    const observe = () => { observed = true; };
+    try {
+      handle = GM_download({
         url,
         name,
         headers,
         saveAs: false,
         conflictAction: 'uniquify',
         onload: () => {
+          observe();
           if (!quiet) showToast('浏览器下载完成：' + name, 'ok');
         },
-        onerror: (error) => showGmDownloadError(error),
+        onerror: (error) => {
+          observe();
+          showGmDownloadError(error);
+        },
         ontimeout: () => {
+          observe();
           showToast('浏览器下载超时。', 'err', 6000);
-        }
-      });
+        },
+        onprogress: () => observe()
+      }) || null;
+      if (hooks.silentMs > 0 && typeof hooks.onSilent === 'function') {
+        setTimeout(() => {
+          if (observed) return;
+          try { if (handle && handle.abort) handle.abort(); } catch { /* ignore */ }
+          hooks.onSilent();
+        }, hooks.silentMs);
+      }
       if (!quiet) showToast('已改用脚本管理器下载：' + name, 'info', 5000);
       return true;
     } catch (error) {
@@ -2420,9 +2581,18 @@ lzma1/lib/index.js:
     if (node.result.preferGmDownload) {
       const gmHeaders = { ...headers };
       delete gmHeaders.Cookie;
-      if (startGmBrowserDownload(url, name, gmHeaders, quiet)) return true;
-      if (!quiet) showToast('该文件已转存到你的网盘；下载它需要脚本管理器提供 GM_download 能力。', 'err', 6500);
-      return false;
+      const saveFromTransfer = () => enqueueTransferredBlobDownload({
+        url,
+        name,
+        headers: gmHeaders,
+        expectedSize: Number(node.size) || 0
+      });
+      if (startGmBrowserDownload(url, name, gmHeaders, quiet, {
+        silentMs: LIMITS.gmDownloadSilentMs,
+        onSilent: saveFromTransfer
+      })) return true;
+      saveFromTransfer();
+      return true;
     }
 
     // 先走页面里的真实下载，浏览器绑定的下载器才能拦截并弹出窗口。
@@ -2998,6 +3168,8 @@ lzma1/lib/index.js:
 
   let ui = null;
   let toastTimer = null;
+  const transferredDownloadQueue = [];
+  let transferredDownloadActive = false;
 
   function createElement(tag, className, text) {
     const element = document.createElement(tag);
