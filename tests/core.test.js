@@ -4,13 +4,6 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const core = require('../DiskDownloader.user.js');
 
-function decodeGopeedUri(uri) {
-  const match = String(uri).match(/^gopeed:\/\/\/create\?params=([\s\S]+)$/);
-  assert.ok(match, 'URI should use gopeed:///create?params=');
-  const base64 = decodeURIComponent(match[1]);
-  return JSON.parse(Buffer.from(base64, 'base64').toString('utf8'));
-}
-
 test('parseShareLink supports Quark share pages', () => {
   assert.deepEqual(core.parseShareLink('https://pan.quark.cn/s/7c6121a9b681?pwd=y5kg'), {
     platform: 'quark',
@@ -297,45 +290,6 @@ test('file name sanitizing and unique name generation', () => {
   assert.equal(core.sanitizeFileName('  '), 'download');
   assert.deepEqual(core.makeUniqueNames(['a.txt', 'a.txt', 'A.TXT', 'b']), ['a.txt', 'a (2).txt', 'A (3).TXT', 'b']);
   assert.equal(core.appendCounter('archive.tar.gz', 2), 'archive.tar (2).gz');
-});
-
-test('Gopeed task includes URL headers and filename', () => {
-  const task = core.buildGopeedTask({
-    url: 'https://dl.example/file',
-    name: 'video.mp4',
-    headers: {
-      'User-Agent': 'UA',
-      Referer: 'https://pan.quark.cn/',
-      Cookie: 'a=1; b=2'
-    }
-  });
-  assert.equal(task.req.url, 'https://dl.example/file');
-  assert.equal(task.req.extra.method, 'GET');
-  assert.deepEqual(task.req.extra.header, {
-    'User-Agent': 'UA',
-    Referer: 'https://pan.quark.cn/',
-    Cookie: 'a=1; b=2'
-  });
-  assert.deepEqual(task.opts, { name: 'video.mp4' });
-});
-
-test('Gopeed URI is base64 JSON with URL-safe transport', () => {
-  const task = core.buildGopeedTask({
-    url: 'https://dl.example/file?x=1&y=2',
-    name: 'a b.mp4',
-    headers: { Cookie: 'x=1', Referer: 'https://pan.quark.cn/' }
-  });
-  const uri = core.buildGopeedUri(task);
-  assert.match(uri, /^gopeed:\/\/\/create\?params=/);
-  assert.deepEqual(decodeGopeedUri(uri), task);
-});
-
-test('Gopeed base normalization accepts root and /api/v1', () => {
-  assert.equal(core.normalizeGopeedBase('http://127.0.0.1:9999/'), 'http://127.0.0.1:9999');
-  assert.equal(core.normalizeGopeedBase('http://127.0.0.1:9999/api/v1'), 'http://127.0.0.1:9999');
-  assert.equal(core.normalizeGopeedBase('http://127.0.0.1:9999/api/v1/tasks'), 'http://127.0.0.1:9999');
-  assert.equal(core.normalizeGopeedBase('not-a-url'), '');
-  assert.equal(core.buildGopeedApiUrl('http://localhost:9999'), 'http://localhost:9999/api/v1/tasks');
 });
 
 test('cURL and aria2 commands quote shell content for both shells', () => {

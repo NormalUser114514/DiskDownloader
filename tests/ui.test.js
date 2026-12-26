@@ -64,18 +64,20 @@ function findRow(window, predicate) {
   return Array.from(shadow(window).querySelectorAll('.dd-row')).find(predicate);
 }
 
-function quarkStub({ downloadErrorCode = 0 } = {}) {
+function quarkStub({ downloadErrorCode = 0, legacyGopeedSettings = false } = {}) {
   return `
     (() => {
       window.unsafeWindow = window;
       window.__gmCalls = [];
       window.__clipboard = '';
       window.__settings = {
-        gopeedEnabled: true,
-        gopeedBase: 'http://127.0.0.1:9999',
-        gopeedToken: 'test-token',
         commandShell: 'posix'
       };
+      if (${legacyGopeedSettings ? 'true' : 'false'}) {
+        window.__settings.gopeedEnabled = true;
+        window.__settings.gopeedBase = 'http://127.0.0.1:9999';
+        window.__settings.gopeedToken = 'test-token';
+      }
       const cookies = [
         { name: '__puus', value: 'puus-test' },
         { name: '__pus', value: 'pus-test' },
@@ -83,6 +85,8 @@ function quarkStub({ downloadErrorCode = 0 } = {}) {
       ];
       window.GM_getValue = (key, fallback) => (key in window.__settings ? window.__settings[key] : fallback);
       window.GM_setValue = (key, value) => { window.__settings[key] = value; };
+      window.__deleted = [];
+      window.GM_deleteValue = (key) => { window.__deleted.push(key); delete window.__settings[key]; };
       window.GM_setClipboard = (text) => { window.__clipboard = String(text); };
       window.GM_registerMenuCommand = () => {};
       window.__gmDownloads = [];
@@ -190,9 +194,6 @@ function baiduStub({ withZip = false } = {}) {
       const withZip = ${withZip ? 'true' : 'false'};
       const previewZipBytes = withZip ? Uint8Array.from(atob('${withZip ? previewDemoBase64 : ''}'), (ch) => ch.charCodeAt(0)) : new Uint8Array(0);
       window.__settings = {
-        gopeedEnabled: true,
-        gopeedBase: 'http://127.0.0.1:9999',
-        gopeedToken: 'test-token',
         commandShell: 'posix'
       };
       const cookies = [
@@ -404,7 +405,7 @@ function passcodeStub() {
   `;
 }
 
-test('Quark flow: scan, resolve, copy cURL, push Gopeed task', async (t) => {
+test('Quark flow: scan, resolve and copy cURL', async (t) => {
   const { dom, window, jsdomErrors } = createDom('https://pan.quark.cn/s/quarkdemo?pwd=9999', quarkStub());
   t.after(() => dom.window.close());
 
@@ -446,43 +447,34 @@ test('Quark flow: scan, resolve, copy cURL, push Gopeed task', async (t) => {
   assert.match(window.__clipboard, /--header 'Referer: https:\/\/pan\.quark\.cn\/'/);
   assert.match(window.__clipboard, /quark-cloud-drive/);
 
-  const gopeedRow = findRow(window, (row) => row.querySelector('[data-action="gopeed"]'));
-  gopeedRow.querySelector('[data-action="gopeed"]').click();
-  await waitFor(
-    () => window.__gmCalls.some((call) => call.url.includes('127.0.0.1:9999/api/v1/tasks')),
-    'Gopeed API request'
-  );
-  const gopeedCall = window.__gmCalls.find((call) => call.url.includes('127.0.0.1:9999/api/v1/tasks'));
-  assert.equal(gopeedCall.headers['X-Api-Token'], 'test-token');
-  const payload = JSON.parse(gopeedCall.data);
-  assert.match(payload.req.extra.header.Cookie, /__puus=puus-test/);
-  assert.equal(payload.req.extra.header.Referer, 'https://pan.quark.cn/');
-  assert.match(payload.req.extra.header['User-Agent'], /quark-cloud-drive/);
-  assert.equal(payload.req.extra.method, 'GET');
-  assert.ok(payload.opts.name.endsWith('.pdf') || payload.opts.name.endsWith('.txt'));
+  assert.deepEqual(jsdomErrors, []);
+});
 
-  // With the API switched off, the same button should fall back to gopeed://.
-  window.__lastAnchorHref = '';
-  window.HTMLAnchorElement.prototype.click = function captureAnchor() {
-    window.__lastAnchorHref = this.getAttribute('href') || '';
-  };
-  const settings = shadow(window).querySelector('[data-role="settings"]');
-  settings.open = true;
-  const toggle = settings.querySelector('[data-setting="gopeedEnabled"]');
-  toggle.checked = false;
-  toggle.dispatchEvent(new window.Event('change', { bubbles: true }));
-  assert.equal(window.__settings.gopeedEnabled, false);
-  const gopeedUriRow = findRow(window, (row) => row.querySelector('[data-action="gopeed"]'));
-  gopeedUriRow.querySelector('[data-action="gopeed"]').click();
-  await waitFor(() => window.__lastAnchorHref.startsWith('gopeed:///create?params='), 'gopeed:// scheme fallback');
-  const uriPayload = JSON.parse(
-    Buffer.from(decodeURIComponent(window.__lastAnchorHref.slice('gopeed:///create?params='.length)), 'base64').toString('utf8')
+test('Gopeed controls are removed and legacy Gopeed settings are cleared', async (t) => {
+  const { dom, window, jsdomErrors } = createDom(
+    'https://pan.quark.cn/s/quarkdemo?pwd=9999',
+    quarkStub({ legacyGopeedSettings: true })
   );
-  assert.match(uriPayload.req.extra.header.Cookie, /__puus=puus-test/);
-  assert.equal(uriPayload.req.extra.header.Referer, 'https://pan.quark.cn/');
-  assert.match(uriPayload.req.extra.header['User-Agent'], /quark-cloud-drive/);
-  assert.equal(uriPayload.req.url.indexOf('https://dl.quark.cn/mock/'), 0);
+  t.after(() => dom.window.close());
+  const root = shadow(window);
+  assert.deepEqual(Array.from(window.__deleted).sort(), ['gopeedBase', 'gopeedEnabled', 'gopeedToken']);
+  for (const key of ['gopeedEnabled', 'gopeedBase', 'gopeedToken']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(window.__settings, key), false);
+  }
+  assert.equal(root.querySelector('[data-setting="gopeedEnabled"]'), null);
+  assert.equal(root.querySelector('[data-setting="gopeedBase"]'), null);
+  assert.equal(root.querySelector('[data-setting="gopeedToken"]'), null);
+  assert.equal(root.querySelector('[data-role="send-all"]'), null);
+  assert.equal(root.textContent.includes('Gopeed'), false);
+  assert.match(root.querySelector('[data-role="settings"] summary').textContent, /复制命令格式/);
 
+  root.querySelector('.dd-fab').click();
+  await waitFor(() => root.querySelectorAll('.dd-row').length === 4, 'Quark file rows');
+  root.querySelector('[data-role="select-all"]').click();
+  root.querySelector('[data-role="resolve"]').click();
+  await waitFor(() => root.querySelectorAll('.dd-badge.ok').length === 3, 'Quark resolution');
+  assert.equal(root.querySelector('[data-action="gopeed"]'), null);
+  assert.ok(root.querySelector('[data-action="browser-download"]'), 'browser download remains available');
   assert.deepEqual(jsdomErrors, []);
 });
 
@@ -620,18 +612,6 @@ test('Baidu flow: scan folders, resolve files, carry full download headers', asy
   assert.ok(browserAnchors[0].href.startsWith('https://d.pcs.baidu.com/file/mock/'));
   assert.equal(browserAnchors[0].referrerPolicy, 'unsafe-url');
   assert.equal(window.__gmDownloads.length, 0);
-
-  const gopeedRow = findRow(window, (row) => row.querySelector('[data-action="gopeed"]'));
-  gopeedRow.querySelector('[data-action="gopeed"]').click();
-  await waitFor(
-    () => window.__gmCalls.some((call) => call.url.includes('127.0.0.1:9999/api/v1/tasks')),
-    'Baidu Gopeed API request'
-  );
-  const gopeedCall = window.__gmCalls.find((call) => call.url.includes('127.0.0.1:9999/api/v1/tasks'));
-  const payload = JSON.parse(gopeedCall.data);
-  assert.match(payload.req.extra.header.Cookie, /BDUSS=bduss-test/);
-  assert.match(payload.req.extra.header.Referer, /\/s\/1testSurl$/);
-  assert.equal(payload.req.extra.header['User-Agent'], window.navigator.userAgent);
 
   assert.deepEqual(jsdomErrors, []);
 });

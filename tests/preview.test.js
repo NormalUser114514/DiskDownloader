@@ -308,7 +308,7 @@ test('ZIP preview: auto-resolve, tree entries, text, unsupported format, media a
   assert.equal(previewRow(window, 'docs/hello.txt'), undefined, 'collapsed folder children should not be rendered');
   assert.equal(previewRow(window, 'folder').disabled, true, 'empty folder should be visible but not expandable');
   assert.equal(fileRow.querySelector('[data-action="preview"]').textContent, '预览');
-  assert.ok(fileRow.querySelector('[data-action="gopeed"]'), 'opening preview should resolve the archive link');
+  assert.ok(fileRow.querySelector('[data-action="browser-download"]'), 'opening preview should resolve the archive link');
   assert.ok(calls.api.some((call) => call.url.includes('/file/download')), 'single-file link resolution should be called');
   assert.ok(calls.range.length >= 2, 'Range requests should be issued');
   assert.equal(calls.range[0].headers.Range, 'bytes=0-0');
