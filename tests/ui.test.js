@@ -769,7 +769,10 @@ test('Baidu flow: not_whitelisted GM_download error offers a Tampermonkey settin
   const toast = root.querySelector('[data-role="toast"]');
   assert.equal(toast.hidden, false);
   assert.match(toast.textContent, /脚本管理器不允许下载这个文件扩展名/);
-  assert.match(toast.textContent, /Downloads → Whitelisted File Extensions/);
+  assert.match(toast.textContent, /通用 → 配置模式/);
+  assert.match(toast.textContent, /新手.*高级/);
+  assert.match(toast.textContent, /下载 BETA → Whitelisted File Extensions/);
+  assert.match(toast.textContent, /新增一项 \.exe/);
   const link = toast.querySelector('[data-role="toast-link"]');
   assert.ok(link, 'toast should include an action link');
   assert.equal(link.tagName, 'BUTTON');

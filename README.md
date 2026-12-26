@@ -28,7 +28,7 @@
 ### v1.3.4
 
 - 修复百度分享页对大文件不下发直链的问题。接口返回 `errno: 0` 但 `list` 是字符串时，脚本会自动在当前账号的网盘根目录创建 `/DiskDownloader_Temp_<时间戳>`，通过 `/share/transfer` 临时转存该文件，再用个人网盘的 PCS 下载端点取链；这条回退链路会使用 `User-Agent: pan.baidu.com`，浏览器下载时优先使用 `GM_download`。临时转存会占用网盘空间，且不会自动删除，下载完成后请手动删除该临时目录。
-- 当 Tampermonkey 以 `not_whitelisted` 拒绝 `GM_download` 下载 `.exe` 时，错误提示会附带可点击的“打开篡改猴下载设置”链接（Chrome / Edge）。原页面会保留 Downloads → Whitelisted File Extensions 的操作说明；把 `exe` 加入白名单后，直接回到原页重试“浏览器下载”，无需刷新或重新解析。链接会自动适配 Chrome Web Store / Microsoft Edge Add-ons 的 Tampermonkey 扩展 ID，并优先使用当前脚本管理器运行时返回的扩展 ID。
+- 当 Tampermonkey 以 `not_whitelisted` 拒绝 `GM_download` 下载 `.exe` 时，错误提示会附带可点击的“打开篡改猴下载设置”链接（Chrome / Edge）。进入设置页后先把“通用 → 配置模式”从“新手”改成“高级”并保存，再找到“下载 BETA → Whitelisted File Extensions”新增 `.exe`。原页面会保留这些操作说明；改完直接回到原页重试“浏览器下载”，无需刷新或重新解析。链接会自动适配 Chrome Web Store / Microsoft Edge Add-ons 的 Tampermonkey 扩展 ID，并优先使用当前脚本管理器运行时返回的扩展 ID。
 - 修复已登录百度网盘时仍提示未读取到 `BDUSS` 的问题。现在会按当前页面、分区 Cookie 和 `BDUSS` / `BDUSS_BFESS` 重新读取登录 Cookie；如果脚本管理器只能读取页面可见 Cookie，会改为提示浏览器下载可沿用登录态、但复制的命令行可能缺少登录 Cookie。
 - 移除 Gopeed 推送功能及相关设置：不再显示文件的 Gopeed 按钮、“发送全部到 Gopeed”以及 Gopeed API 地址 / Token 设置。
 - 保留浏览器下载、cURL、aria2c 和 URL 操作，以及复制的命令格式设置。
@@ -206,7 +206,7 @@ curl -L --fail --retry 3 --output '文件名.mp4' --header 'User-Agent: ...' --h
 
 - 脚本会发起真实的浏览器下载。如果浏览器已经把下载绑定到 IDM、Motrix 或其他下载器，下载器应弹出窗口并开始任务。
 - 批量下载多个文件时，Chrome / Edge 可能询问是否允许下载多个文件，请选择允许。
-- 如果页面下载没能启动，脚本会再尝试 `GM_download`；这时需要脚本管理器允许下载。百度大文件临时转存后的回退链路会直接使用 `GM_download`，并把 UA 设为 `pan.baidu.com`。如果提示脚本管理器不允许这个扩展名，点提示中的“打开篡改猴下载设置”，在 Downloads → Whitelisted File Extensions 中加入 `exe` 后回原页重试。
+- 如果页面下载没能启动，脚本会再尝试 `GM_download`；这时需要脚本管理器允许下载。百度大文件临时转存后的回退链路会直接使用 `GM_download`，并把 UA 设为 `pan.baidu.com`。如果提示脚本管理器不允许这个扩展名，点提示中的“打开篡改猴下载设置”，把“通用 → 配置模式”改为“高级”并保存，再到“下载 BETA → Whitelisted File Extensions”新增 `.exe` 后回原页重试。
 - 如果下载器已经接手，但任务返回 401 / 403，请确认脚本管理器是否可读取 HttpOnly Cookie（Tampermonkey Beta / Violentmonkey 的 HTTP-only 权限），或改用 cURL 命令；它会带上 `User-Agent`、`Referer` 和 `Cookie`。
 
 **Q：解析成功但下载 401 / 403？**
@@ -219,7 +219,11 @@ curl -L --fail --retry 3 --output '文件名.mp4' --header 'User-Agent: ...' --h
 
 **Q：百度提示“该文件超出分享页直接下载限制”？**
 
-这是平台对分享直链的限制。现在脚本会对 `errno: 0` 且 `list` 为字符串的大文件自动尝试：在“我的网盘”创建临时目录 → 转存当前文件 → 用个人网盘 PCS 下载端点取链。需要登录账号；会占用网盘空间，临时目录（`/DiskDownloader_Temp_<时间戳>`）不会自动删除，请在下载完成后手动删除。若出现“脚本管理器不允许下载这个文件扩展名”，不是解析失败，而是 Tampermonkey 的 `.exe` 下载白名单限制：点击提示里的“打开篡改猴下载设置”，在 Downloads → Whitelisted File Extensions 加入 `exe`，回到原页重试“浏览器下载”即可。如果链接被阻止，也可以从浏览器工具栏的篡改猴图标打开管理面板，再进入设置。
+这是平台对分享直链的限制。现在脚本会对 `errno: 0` 且 `list` 为字符串的大文件自动尝试：在“我的网盘”创建临时目录 → 转存当前文件 → 用个人网盘 PCS 下载端点取链。需要登录账号；会占用网盘空间，临时目录（`/DiskDownloader_Temp_<时间戳>`）不会自动删除，请在下载完成后手动删除。若出现“脚本管理器不允许下载这个文件扩展名”，不是解析失败，而是 Tampermonkey 的 `.exe` 下载白名单限制：点击提示里的“打开篡改猴下载设置”，把“通用 → 配置模式”从“新手”改为“高级”并保存，再找“下载 BETA → Whitelisted File Extensions”新增 `.exe`，回到原页重试“浏览器下载”即可。如果链接被阻止，也可以从浏览器工具栏的篡改猴图标打开管理面板，再进入设置。
+
+**Q：Tampermonkey 设置页找不到 Download 或下载选项？**
+
+“新手”配置模式会隐藏下载白名单。把页面上方“通用 → 配置模式”改为“高级”并保存，页面会显示更多分组；往下找到“下载 BETA → Whitelisted File Extensions”，在列表中新增 `.exe` 后保存。
 
 **Q：夸克提示“请先登录”或 `23018`？**
 

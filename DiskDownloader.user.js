@@ -2337,13 +2337,14 @@ lzma1/lib/index.js:
     const code = error && error.error ? String(error.error) : '';
     if (code === 'not_whitelisted') {
       const hint =
-        '无法启动浏览器下载。脚本管理器不允许下载这个文件扩展名。请点下方链接，在 Tampermonkey 设置页找到 Downloads → Whitelisted File Extensions，把 exe 加入白名单；然后回到本页，直接重新点击“浏览器下载”。';
+        '无法启动浏览器下载。脚本管理器不允许下载这个文件扩展名。请点下方链接，在 Tampermonkey 设置页把“通用 → 配置模式”从“新手”改成“高级”并保存；' +
+        '页面会出现更多选项，找到“下载 BETA → Whitelisted File Extensions”，新增一项 .exe 并保存；然后回到本页，直接重新点击“浏览器下载”。';
       if (typeof GM_openInTab === 'function' && !/\bFirefox\//i.test(navigator.userAgent || '')) {
         showToast(hint, 'err', 0, {
           label: '打开篡改猴下载设置',
           onClick: () => {
             if (openTampermonkeyDownloadSettings()) return;
-            showToast('未能自动打开设置页。请手动打开 Tampermonkey 设置 → Downloads → Whitelisted File Extensions，把 exe 加入白名单。', 'err', 0);
+            showToast('未能自动打开设置页。请手动打开 Tampermonkey 设置：通用 → 配置模式改为高级，再到下载 BETA → Whitelisted File Extensions 新增 .exe 并保存。', 'err', 0);
           }
         });
       } else {
