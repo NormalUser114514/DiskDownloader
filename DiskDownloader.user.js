@@ -2224,7 +2224,7 @@ lzma1/lib/index.js:
     file:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>',
     archive:
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h5l2 2h8A1.5 1.5 0 0 1 21 8.5v9A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z"/><path d="M12 8.4v7.4" stroke-width="2.4"/><path d="M10.3 9.2h3.4M10.3 11.1h3.4M10.3 13h3.4" stroke-width="2.2"/><rect x="10.2" y="15.4" width="3.6" height="2.6" rx="0.5" fill="currentColor" stroke="none"/></svg>',
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2.8h7.2L18.5 7.6v12.6a1.4 1.4 0 0 1-1.4 1.4H6.3a1.4 1.4 0 0 1-1.4-1.4V4.2A1.4 1.4 0 0 1 6.3 2.8z"/><path d="M13.2 2.8v5h5.3"/><rect x="6.25" y="9.9" width="11.6" height="6.4" rx="1.4" fill="currentColor" stroke="none"/><text x="12.05" y="14.65" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-weight="900" font-size="6" letter-spacing="-.45" fill="var(--bg)" stroke="none">ZIP</text></svg>',
     executable:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M3.5 9h17"/><path d="M8 13.2h3.2v3.2H8z"/><path d="M13.2 13.5h3.3M13.2 16h2.2"/></svg>',
     document:
