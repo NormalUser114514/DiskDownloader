@@ -44,6 +44,66 @@
 
   const APP_NAME = '网盘下载助手';
   const APP_VERSION = '1.3.4';
+  const DEBUG_DOWNLOAD = true;
+
+  function debugLog(event, detail) {
+    if (!DEBUG_DOWNLOAD) return;
+    const entry = {
+      time: new Date().toISOString(),
+      event,
+      detail: detail === undefined ? null : detail
+    };
+    try {
+      const bucket = Array.isArray(window.__diskDownloaderDebug) ? window.__diskDownloaderDebug : [];
+      bucket.push(entry);
+      if (bucket.length > 80) bucket.shift();
+      window.__diskDownloaderDebug = bucket;
+    } catch {
+      // 页面不允许挂调试数组时，仍尽量写控制台。
+    }
+    try {
+      console.log('[DiskDownloader]', event, detail === undefined ? '' : detail);
+    } catch {
+      // ignore
+    }
+  }
+
+  function debugManagerInfo() {
+    let manager = null;
+    try {
+      if (typeof GM_info !== 'undefined' && GM_info) {
+        manager = {
+          scriptHandler: GM_info.scriptHandler || '',
+          version: GM_info.version || '',
+          downloadMode: GM_info.downloadMode || '',
+          sandboxMode: GM_info.sandboxMode || '',
+          scriptVersion: GM_info.script && GM_info.script.version ? GM_info.script.version : ''
+        };
+      }
+    } catch (error) {
+      manager = { error: String(error && error.message ? error.message : error) };
+    }
+    return {
+      appVersion: APP_VERSION,
+      gmDownload: typeof GM_download,
+      gmXhr: typeof GM_xmlhttpRequest,
+      createObjectURL: typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function',
+      manager
+    };
+  }
+
+  function debugDownloadUrl(url) {
+    try {
+      const parsed = new URL(String(url || ''), location.href);
+      return {
+        host: parsed.host,
+        path: parsed.pathname,
+        filePath: parsed.searchParams.get('path') || ''
+      };
+    } catch {
+      return { raw: String(url || '').slice(0, 120) };
+    }
+  }
   // Chrome Web Store 和 Microsoft Edge Add-ons 的 Tampermonkey 扩展 ID 不同。
   const TAMPERMONKEY_CHROME_EXTENSION_ID = 'dhdgffkkebhmkfjojejmpbldmpobfkfo';
   const TAMPERMONKEY_EDGE_EXTENSION_ID = 'iikmkjmpaadaobahmlepeloendndfphd';
@@ -70,7 +130,10 @@
     requestTimeoutMs: 30000,
     baiduShareDirectSoftLimit: 20,
     gmDownloadSilentMs: 2000,
-    transferredDownloadStallMs: 60000
+    transferredDownloadStallMs: 60000,
+    transferredFetchStartMs: 15000,
+    transferredProgressUiMs: 400,
+    transferredWriteBufferBytes: 1024 * 1024
   };
 
   const BAIDU_ERROR_MESSAGES = {
@@ -2386,7 +2449,8 @@ lzma1/lib/index.js:
 
   function transferredPayloadError(response, blob, expectedSize) {
     const status = Number(response && response.status) || 0;
-    if (status !== 200 && status !== 206) return '网盘返回 HTTP ' + (status || '?') + '，没有开始保存文件。';
+    // Tampermonkey 的 stream onloadstart 经常把 status 报成 0，这时改看实际内容。
+    if (status && status !== 200 && status !== 206) return '网盘返回 HTTP ' + status + '，没有开始保存文件。';
     const headerType = responseHeaderValue(response && response.responseHeaders, 'content-type').toLowerCase();
     const blobType = String((blob && blob.type) || '').toLowerCase();
     const type = headerType || blobType;
@@ -2399,11 +2463,142 @@ lzma1/lib/index.js:
     return '';
   }
 
+  function transferredHeaderError(response) {
+    const status = Number(response && response.status) || 0;
+    if (status && status !== 200 && status !== 206) return '网盘返回 HTTP ' + status + '，没有开始保存文件。';
+    const headerType = responseHeaderValue(response && response.responseHeaders, 'content-type').toLowerCase();
+    if (headerType.includes('text/html') || headerType.includes('application/json') || headerType.includes('text/plain')) {
+      return '网盘没有返回文件内容。请确认账号仍登录，然后重新解析再下载。';
+    }
+    return '';
+  }
+
+  function looksLikeErrorBytes(bytes) {
+    if (!bytes) return false;
+    const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes.buffer || bytes);
+    if (!view.length) return false;
+    let text = '';
+    try {
+      text = new TextDecoder('utf-8').decode(view.subarray(0, Math.min(view.length, 80))).trim().toLowerCase();
+    } catch {
+      return false;
+    }
+    return text.startsWith('<!doctype') || text.startsWith('<html') || text.startsWith('{') || text.startsWith('[');
+  }
+
+  function isByteStream(value) {
+    return Boolean(value && typeof value.getReader === 'function');
+  }
+
+  function concatByteChunks(chunks, total) {
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      const view = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk.buffer || chunk);
+      merged.set(view, offset);
+      offset += view.byteLength;
+    }
+    return merged;
+  }
+
+  async function readByteStream(stream, onChunk, writable) {
+    const reader = stream.getReader();
+    const chunks = [];
+    const pending = [];
+    let pendingSize = 0;
+    let loaded = 0;
+    const flush = async () => {
+      if (!pendingSize) return;
+      const merged = concatByteChunks(pending, pendingSize);
+      pending.length = 0;
+      pendingSize = 0;
+      if (writable) await writable.write(merged);
+      else chunks.push(merged);
+    };
+    try {
+      while (true) {
+        const result = await reader.read();
+        if (!result || result.done) break;
+        const chunk = result.value;
+        if (!chunk) continue;
+        const size = Number(chunk.byteLength || chunk.length) || 0;
+        pending.push(chunk);
+        pendingSize += size;
+        loaded += size;
+        if (typeof onChunk === 'function') onChunk(loaded, chunk);
+        if (pendingSize >= LIMITS.transferredWriteBufferBytes) await flush();
+      }
+      await flush();
+    } finally {
+      try { reader.releaseLock(); } catch { /* ignore */ }
+    }
+    if (writable) return null;
+    return new Blob(chunks, { type: 'application/octet-stream' });
+  }
+
+  function getPageHostFunction(name) {
+    const hosts = [];
+    try {
+      if (typeof unsafeWindow !== 'undefined' && unsafeWindow) hosts.push(unsafeWindow);
+    } catch {
+      // 沙箱拿不到页面对象时，退回当前 window。
+    }
+    hosts.push(window);
+    for (const host of hosts) {
+      try {
+        if (host && typeof host[name] === 'function') return { host, fn: host[name] };
+      } catch {
+        // 某些环境下读取页面函数会抛错，继续尝试下一个宿主。
+      }
+    }
+    return null;
+  }
+
+  function beginTransferredSaveTarget(name, directoryHandle) {
+    if (directoryHandle && typeof directoryHandle.getFileHandle === 'function') {
+      return directoryHandle.getFileHandle(name, { create: true }).then((handle) => handle.createWritable());
+    }
+    const picker = getPageHostFunction('showSaveFilePicker');
+    if (!picker) return null;
+    return picker.fn.call(picker.host, { suggestedName: name }).then((handle) => handle.createWritable());
+  }
+
+  function blobFromUnknownBody(body) {
+    if (!body) return null;
+    if (typeof Blob !== 'undefined' && body instanceof Blob) return body;
+    if (typeof body.size === 'number' && typeof body.slice === 'function') return body;
+    if (body instanceof ArrayBuffer) return new Blob([body], { type: 'application/octet-stream' });
+    if (ArrayBuffer.isView(body)) return new Blob([body], { type: 'application/octet-stream' });
+    return null;
+  }
+
+  function pageUrlApi() {
+    try {
+      if (typeof unsafeWindow !== 'undefined' && unsafeWindow && unsafeWindow.URL && typeof unsafeWindow.URL.createObjectURL === 'function') {
+        return unsafeWindow.URL;
+      }
+    } catch {
+      // 沙箱拿不到页面 URL 时，退回当前环境的 URL。
+    }
+    return typeof URL !== 'undefined' ? URL : null;
+  }
+
   function saveBlobDownload(blob, name) {
-    if (!blob || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return false;
+    const urlApi = pageUrlApi();
+    debugLog('blob-save-start', {
+      name,
+      blobType: blob && blob.type ? blob.type : '',
+      blobSize: blob && blob.size ? blob.size : 0,
+      blobCtor: blob && blob.constructor ? blob.constructor.name : typeof blob,
+      createObjectURL: Boolean(urlApi && typeof urlApi.createObjectURL === 'function')
+    });
+    if (!blob || !urlApi || typeof urlApi.createObjectURL !== 'function') {
+      debugLog('blob-save-skip', { reason: 'missing-blob-or-createObjectURL' });
+      return false;
+    }
     let objectUrl = '';
     try {
-      objectUrl = URL.createObjectURL(blob);
+      objectUrl = urlApi.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = objectUrl;
       anchor.download = name;
@@ -2411,18 +2606,25 @@ lzma1/lib/index.js:
       anchor.style.display = 'none';
       (document.body || document.documentElement).appendChild(anchor);
       anchor.click();
+      debugLog('blob-save-clicked', {
+        name,
+        objectUrlPrefix: String(objectUrl || '').slice(0, 32),
+        download: anchor.download,
+        attached: Boolean(anchor.parentNode)
+      });
       setTimeout(() => anchor.remove(), 1000);
       return true;
-    } catch {
+    } catch (error) {
+      debugLog('blob-save-error', { message: String(error && error.message ? error.message : error) });
       if (objectUrl) {
-        try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
+        try { urlApi.revokeObjectURL(objectUrl); } catch { /* ignore */ }
       }
       return false;
     } finally {
       if (objectUrl) {
         const urlToRevoke = objectUrl;
         setTimeout(() => {
-          try { URL.revokeObjectURL(urlToRevoke); } catch { /* ignore */ }
+          try { urlApi.revokeObjectURL(urlToRevoke); } catch { /* ignore */ }
         }, 180000);
       }
     }
@@ -2444,87 +2646,392 @@ lzma1/lib/index.js:
     });
   }
 
-  function runTransferredBlobDownload(job) {
-    const name = job.name;
+  function transferredRequestHeaders(jobHeaders, extra) {
     const headers = {};
-    for (const [key, value] of Object.entries(job.headers || {})) {
+    for (const [key, value] of Object.entries(jobHeaders || {})) {
       if (/^cookie$/i.test(key)) continue;
       const cleaned = sanitizeHeaderValue(value);
       if (cleaned) headers[key] = cleaned;
     }
-    return new Promise((resolve) => {
-      if (typeof GM_xmlhttpRequest !== 'function') {
-        showToast('无法启动浏览器下载。当前脚本管理器不能拉取已转存的文件。', 'err', 6500);
-        resolve(false);
-        return;
+    if (extra) {
+      for (const [key, value] of Object.entries(extra)) {
+        const cleaned = sanitizeHeaderValue(value);
+        if (cleaned) headers[key] = cleaned;
       }
+    }
+    return headers;
+  }
+
+  function reportTransferredProgress(name, loaded, total, speed, savingToDisk) {
+    const action = savingToDisk ? '正在写入本地文件：' : '正在拉取文件：';
+    const speedText = speed > 0 ? ' ' + formatBytes(speed) + '/s' : '';
+    if (total > 0) {
+      const percent = Math.max(0, Math.min(100, Math.round((loaded / total) * 100)));
+      showToast(action + name + ' ' + percent + '%' + speedText, 'info', 0);
+    } else if (loaded > 0) {
+      showToast(action + name + ' ' + formatBytes(loaded) + speedText, 'info', 0);
+    }
+  }
+
+  function requestTransferredProbe(job, headers) {
+    const name = job.name;
+    return new Promise((resolve, reject) => {
       let settled = false;
       let request = null;
-      let stallTimer = null;
-      const finish = (ok) => {
+      let handling = false;
+      const finish = (fn, value) => {
         if (settled) return;
         settled = true;
-        if (stallTimer) clearTimeout(stallTimer);
-        resolve(ok);
+        clearTimeout(startTimer);
+        fn(value);
       };
-      const fail = (message) => {
+      let aborting = false;
+      const startTimer = setTimeout(() => {
+        debugLog('blob-probe-silent', { name, silentMs: LIMITS.transferredFetchStartMs });
+        aborting = true;
         try { if (request && request.abort) request.abort(); } catch { /* ignore */ }
-        showToast('无法启动浏览器下载。' + message, 'err', 7000);
-        finish(false);
+        finish(reject, new Error('拉取请求没有开始。请在脚本管理器里允许访问 d.pcs.baidu.com，然后重试。'));
+      }, LIMITS.transferredFetchStartMs);
+      const fail = (message) => {
+        debugLog('blob-probe-fail', { name, message });
+        aborting = true;
+        try { if (request && request.abort) request.abort(); } catch { /* ignore */ }
+        finish(reject, new Error(message));
       };
-      const armStall = () => {
-        if (stallTimer) clearTimeout(stallTimer);
-        stallTimer = setTimeout(() => fail('下载长时间没有进度，已停止。'), LIMITS.transferredDownloadStallMs);
+      const handleResponse = async (response, source) => {
+        if (handling || settled) return;
+        const status = Number(response && response.status) || 0;
+        const stream = isByteStream(response && response.response);
+        debugLog('blob-probe-response', {
+          name,
+          source,
+          readyState: Number(response && response.readyState) || 0,
+          status,
+          contentType: responseHeaderValue(response && response.responseHeaders, 'content-type'),
+          contentRange: responseHeaderValue(response && response.responseHeaders, 'content-range'),
+          finalUrl: debugDownloadUrl(response && response.finalUrl ? response.finalUrl : job.url),
+          stream
+        });
+        const headerProblem = transferredHeaderError(response);
+        if (headerProblem) {
+          handling = true;
+          fail(headerProblem);
+          return;
+        }
+        if (!stream && source === 'onloadstart') return;
+        handling = true;
+        try {
+          if (stream) {
+            const reader = response.response.getReader();
+            const first = await reader.read();
+            if (first && first.value && looksLikeErrorBytes(first.value)) {
+              fail('网盘没有返回文件内容。请确认账号仍登录，然后重新解析再下载。');
+              return;
+            }
+            try { await reader.cancel(); } catch { /* ignore */ }
+          }
+          finish(resolve, response);
+          aborting = true;
+          try { if (request && request.abort) request.abort(); } catch { /* ignore */ }
+        } catch (error) {
+          fail(error && error.message ? error.message : '探测已转存文件失败。');
+        }
       };
-      showToast('脚本管理器没有开始下载，改为直接拉取并保存：' + name, 'info', 4000);
+      debugLog('blob-probe-start', {
+        name,
+        url: debugDownloadUrl(job.url),
+        headerNames: Object.keys(headers),
+        userAgent: headers['User-Agent'] || '',
+        referer: headers.Referer || '',
+        responseType: 'stream'
+      });
       try {
         request = GM_xmlhttpRequest({
           method: 'GET',
           url: job.url,
           headers,
-          responseType: 'blob',
+          responseType: 'stream',
           anonymous: false,
-          onprogress: (event) => {
-            armStall();
-            const loaded = Number(event && event.loaded) || 0;
-            const total = Number(event && event.total) || Number(job.expectedSize) || 0;
-            if (total > 0) {
-              const percent = Math.max(0, Math.min(100, Math.round((loaded / total) * 100)));
-              showToast('正在拉取文件：' + name + ' ' + percent + '%', 'info', 0);
-            } else if (loaded > 0) {
-              showToast('正在拉取文件：' + name + ' ' + formatBytes(loaded), 'info', 0);
-            }
+          timeout: LIMITS.transferredFetchStartMs,
+          onreadystatechange: (response) => {
+            debugLog('blob-probe-state', {
+              name,
+              readyState: Number(response && response.readyState) || 0,
+              status: Number(response && response.status) || 0
+            });
           },
-          onload: (response) => {
-            const blob = response && (response.response || response.responseBlob);
-            const problem = transferredPayloadError(response, blob, Number(job.expectedSize) || 0);
-            if (problem) {
-              fail(problem);
-              return;
-            }
-            if (!saveBlobDownload(blob, name)) {
-              fail('浏览器没能保存已拉取的文件。');
-              return;
-            }
-            showToast('已交给浏览器下载：' + name, 'ok', 5000);
-            finish(true);
+          onloadstart: (response) => { handleResponse(response, 'onloadstart'); },
+          onload: (response) => { handleResponse(response, 'onload'); },
+          onerror: (error) => {
+            debugLog('blob-probe-error', {
+              name,
+              error: error && error.error ? String(error.error) : '',
+              details: error && error.details ? String(error.details) : '',
+              status: Number(error && error.status) || 0
+            });
+            fail('拉取已转存文件失败，请检查网络或 @connect 权限。');
           },
-          onerror: () => fail('拉取已转存文件失败，请检查网络或 @connect 权限。'),
-          ontimeout: () => fail('拉取已转存文件超时。'),
-          onabort: () => finish(false)
-        });
+          ontimeout: () => {
+            debugLog('blob-probe-timeout', { name });
+            fail('拉取已转存文件超时。');
+          },
+          onabort: () => {
+            debugLog('blob-probe-abort', { name, settled });
+            if (!settled && !aborting) finish(reject, new Error('探测请求被中止。'));
+          }
+        }) || null;
+      } catch (error) {
+        fail(error && error.message ? error.message : '无法探测已转存的文件。');
+      }
+    });
+  }
+
+  function requestTransferredStream(job, headers) {
+    const name = job.name;
+    const expectedSize = Number(job.expectedSize) || 0;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let request = null;
+      let stallTimer = null;
+      let startTimer = null;
+      let consuming = false;
+      let aborting = false;
+      let lastUiAt = 0;
+      let lastUiLoaded = 0;
+      const savingToDisk = Boolean(job.writable);
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        if (stallTimer) clearTimeout(stallTimer);
+        if (startTimer) clearTimeout(startTimer);
+        fn(value);
+      };
+      const reportProgress = (loaded, total, force) => {
+        const now = Date.now();
+        if (!force && lastUiAt && now - lastUiAt < LIMITS.transferredProgressUiMs) return;
+        const elapsed = Math.max(1, now - (lastUiAt || now));
+        const speed = lastUiAt ? ((loaded - lastUiLoaded) / elapsed) * 1000 : 0;
+        lastUiAt = now;
+        lastUiLoaded = loaded;
+        debugLog('blob-fetch-progress', { name, loaded, total, stream: true, savingToDisk });
+        reportTransferredProgress(name, loaded, total, speed, savingToDisk);
+      };
+      const fail = (message) => {
+        debugLog('blob-fetch-fail', { name, message });
+        aborting = true;
+        try { if (request && request.abort) request.abort(); } catch { /* ignore */ }
+        finish(reject, new Error(message));
+      };
+      const armStall = () => {
+        if (stallTimer) clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => fail('下载长时间没有进度，已停止。'), LIMITS.transferredDownloadStallMs);
+      };
+      const markStarted = () => {
+        if (startTimer) {
+          clearTimeout(startTimer);
+          startTimer = null;
+        }
         armStall();
+      };
+      const consume = async (response, source) => {
+        if (consuming || settled) return;
+        const body = response && (response.response || response.responseBlob);
+        const status = Number(response && response.status) || 0;
+        debugLog('blob-fetch-load', {
+          name,
+          source,
+          readyState: Number(response && response.readyState) || 0,
+          status,
+          statusText: response && response.statusText ? String(response.statusText) : '',
+          finalUrl: debugDownloadUrl(response && response.finalUrl ? response.finalUrl : job.url),
+          contentType: responseHeaderValue(response && response.responseHeaders, 'content-type'),
+          contentLength: responseHeaderValue(response && response.responseHeaders, 'content-length'),
+          responseCtor: body && body.constructor ? body.constructor.name : typeof body,
+          stream: isByteStream(body),
+          expectedSize
+        });
+        const headerProblem = transferredHeaderError(response);
+        if (headerProblem) {
+          consuming = true;
+          fail(headerProblem);
+          return;
+        }
+        if (!isByteStream(body) && !blobFromUnknownBody(body) && source === 'onloadstart') return;
+        consuming = true;
+        markStarted();
+        try {
+          let blob = null;
+          let written = 0;
+          if (isByteStream(body)) {
+            const total = Number(responseHeaderValue(response && response.responseHeaders, 'content-length')) || expectedSize;
+            let checkedHead = false;
+            blob = await readByteStream(body, (loaded, chunk) => {
+              written = loaded;
+              if (!checkedHead) {
+                checkedHead = true;
+                if (looksLikeErrorBytes(chunk)) {
+                  throw new Error('网盘没有返回文件内容。请确认账号仍登录，然后重新解析再下载。');
+                }
+              }
+              armStall();
+              reportProgress(loaded, total, loaded >= total && total > 0);
+            }, job.writable || null);
+          } else {
+            blob = blobFromUnknownBody(body);
+            written = Number(blob && blob.size) || 0;
+            if (job.writable && blob) await job.writable.write(blob);
+          }
+          const payload = job.writable ? { size: written, type: 'application/octet-stream' } : blob;
+          const problem = transferredPayloadError(response, payload, expectedSize);
+          if (problem) {
+            fail(problem);
+            return;
+          }
+          if (job.writable) await job.writable.close();
+          finish(resolve, payload);
+        } catch (error) {
+          fail(error && error.message ? error.message : '读取已转存文件失败。');
+        }
+      };
+      debugLog('blob-fetch-start', {
+        name,
+        url: debugDownloadUrl(job.url),
+        headerNames: Object.keys(headers),
+        userAgent: headers['User-Agent'] || '',
+        referer: headers.Referer || '',
+        expectedSize,
+        responseType: 'stream',
+        queue: transferredDownloadQueue.length
+      });
+      startTimer = setTimeout(() => {
+        debugLog('blob-fetch-silent', { name, silentMs: LIMITS.transferredFetchStartMs });
+        fail('拉取请求没有开始。请在脚本管理器里允许访问 d.pcs.baidu.com，然后重试。');
+      }, LIMITS.transferredFetchStartMs);
+      try {
+        request = GM_xmlhttpRequest({
+          method: 'GET',
+          url: job.url,
+          headers,
+          responseType: 'stream',
+          anonymous: false,
+          onreadystatechange: (response) => {
+            debugLog('blob-fetch-state', {
+              name,
+              readyState: Number(response && response.readyState) || 0,
+              status: Number(response && response.status) || 0
+            });
+            if (Number(response && response.readyState) >= 2) markStarted();
+          },
+          onprogress: (event) => {
+            markStarted();
+            const loaded = Number(event && event.loaded) || 0;
+            const total = Number(event && event.total) || expectedSize;
+            reportProgress(loaded, total, false);
+          },
+          onloadstart: (response) => { consume(response, 'onloadstart'); },
+          onload: (response) => { consume(response, 'onload'); },
+          onerror: (error) => {
+            debugLog('blob-fetch-error', {
+              name,
+              error: error && error.error ? String(error.error) : '',
+              details: error && error.details ? String(error.details) : '',
+              status: Number(error && error.status) || 0
+            });
+            fail('拉取已转存文件失败，请检查网络或 @connect 权限。');
+          },
+          ontimeout: () => {
+            debugLog('blob-fetch-timeout', { name });
+            fail('拉取已转存文件超时。');
+          },
+          onabort: () => {
+            debugLog('blob-fetch-abort', { name, settled });
+            if (!settled && !aborting) finish(reject, new Error('拉取请求被中止。'));
+          }
+        }) || null;
       } catch (error) {
         fail(error && error.message ? error.message : '无法拉取已转存的文件。');
       }
     });
   }
 
+  async function runTransferredBlobDownload(job) {
+    const name = job.name;
+    if (typeof GM_xmlhttpRequest !== 'function') {
+      debugLog('blob-fetch-missing-xhr', debugManagerInfo());
+      showToast('无法启动浏览器下载。当前脚本管理器不能拉取已转存的文件。', 'err', 6500);
+      return false;
+    }
+    const headers = transferredRequestHeaders(job.headers);
+    let writable = null;
+    if (job.savePromise) {
+      try {
+        writable = await job.savePromise;
+      } catch (error) {
+        const cancelled = error && (error.name === 'AbortError' || error.name === 'NotAllowedError');
+        debugLog('blob-save-picker', {
+          name,
+          cancelled: Boolean(cancelled),
+          message: String(error && error.message ? error.message : error)
+        });
+        if (cancelled) {
+          showToast('已取消保存。', 'info', 4000);
+          return false;
+        }
+      }
+    }
+    job.writable = writable;
+    showToast(writable ? '已选择保存位置，开始写入：' + name : '正在拉取已转存的文件：' + name, 'info', 4000);
+    try {
+      const blob = await requestTransferredStream(job, headers);
+      debugLog('blob-fetch-complete', {
+        name,
+        savedToDisk: Boolean(writable),
+        blobSize: blob && blob.size ? blob.size : 0,
+        expectedSize: Number(job.expectedSize) || 0
+      });
+      if (writable) {
+        showToast('已保存到本地：' + name, 'ok', 5000);
+        return true;
+      }
+      if (!saveBlobDownload(blob, name)) {
+        showToast('无法启动浏览器下载。浏览器没能保存已拉取的文件。', 'err', 7000);
+        return false;
+      }
+      showToast('已交给浏览器下载：' + name, 'ok', 5000);
+      return true;
+    } catch (error) {
+      if (writable) {
+        try { await writable.abort(); } catch { /* ignore */ }
+      }
+      const message = error && error.message ? error.message : '无法拉取已转存的文件。';
+      debugLog('blob-fetch-fail', { name, message });
+      showToast('无法启动浏览器下载。' + message, 'err', 7000);
+      return false;
+    }
+  }
+
   function startGmBrowserDownload(url, name, headers, quiet, hooks = {}) {
-    if (typeof GM_download !== 'function') return false;
+    if (typeof GM_download !== 'function') {
+      debugLog('gm-download-missing', debugManagerInfo());
+      return false;
+    }
     let observed = false;
     let handle = null;
-    const observe = () => { observed = true; };
+    const seen = [];
+    const observe = (kind, detail) => {
+      observed = true;
+      seen.push(kind);
+      debugLog('gm-download-' + kind, detail || { name });
+    };
+    debugLog('gm-download-call', {
+      name,
+      url: debugDownloadUrl(url),
+      headerNames: Object.keys(headers || {}),
+      userAgent: headers && headers['User-Agent'] ? headers['User-Agent'] : '',
+      referer: headers && headers.Referer ? headers.Referer : '',
+      silentMs: Number(hooks.silentMs) || 0,
+      manager: debugManagerInfo()
+    });
     try {
       handle = GM_download({
         url,
@@ -2532,22 +3039,45 @@ lzma1/lib/index.js:
         headers,
         saveAs: false,
         conflictAction: 'uniquify',
-        onload: () => {
-          observe();
+        onload: (result) => {
+          observe('load', {
+            name,
+            resultType: result && result.constructor ? result.constructor.name : typeof result
+          });
           if (!quiet) showToast('浏览器下载完成：' + name, 'ok');
         },
         onerror: (error) => {
-          observe();
+          observe('error', {
+            name,
+            error: error && error.error ? String(error.error) : '',
+            details: error && error.details ? String(error.details) : ''
+          });
           showGmDownloadError(error);
         },
         ontimeout: () => {
-          observe();
+          observe('timeout', { name });
           showToast('浏览器下载超时。', 'err', 6000);
         },
-        onprogress: () => observe()
+        onprogress: (progress) => observe('progress', {
+          name,
+          loaded: Number(progress && progress.loaded) || 0,
+          total: Number(progress && progress.total) || 0,
+          lengthComputable: Boolean(progress && progress.lengthComputable)
+        })
       }) || null;
+      debugLog('gm-download-returned', {
+        name,
+        hasAbort: Boolean(handle && typeof handle.abort === 'function'),
+        handleType: handle && handle.constructor ? handle.constructor.name : typeof handle
+      });
       if (hooks.silentMs > 0 && typeof hooks.onSilent === 'function') {
         setTimeout(() => {
+          debugLog('gm-download-watchdog', {
+            name,
+            observed,
+            seen,
+            silentMs: hooks.silentMs
+          });
           if (observed) return;
           try { if (handle && handle.abort) handle.abort(); } catch { /* ignore */ }
           hooks.onSilent();
@@ -2556,6 +3086,7 @@ lzma1/lib/index.js:
       if (!quiet) showToast('已改用脚本管理器下载：' + name, 'info', 5000);
       return true;
     } catch (error) {
+      debugLog('gm-download-throw', { name, message: String(error && error.message ? error.message : error) });
       showToast(error && error.message ? error.message : '无法启动浏览器下载。', 'err', 6000);
       return false;
     }
@@ -2578,20 +3109,36 @@ lzma1/lib/index.js:
       if (cleaned) headers[key] = cleaned;
     }
 
+    debugLog('browser-download-click', {
+      name,
+      preferGmDownload: Boolean(node.result.preferGmDownload),
+      size: Number(node.size) || 0,
+      transferPath: node.result.transferPath || '',
+      url: debugDownloadUrl(url),
+      headerNames: Object.keys(headers),
+      quiet,
+      manager: debugManagerInfo()
+    });
+    if (node.result.preferGmDownload && !quiet) {
+      showToast('调试信息已输出到浏览器控制台，过滤 DiskDownloader。', 'info', 4000);
+    }
+
     if (node.result.preferGmDownload) {
       const gmHeaders = { ...headers };
       delete gmHeaders.Cookie;
-      const saveFromTransfer = () => enqueueTransferredBlobDownload({
+      let savePromise = null;
+      try {
+        savePromise = beginTransferredSaveTarget(name, options.directoryHandle || null);
+      } catch (error) {
+        savePromise = Promise.reject(error);
+      }
+      enqueueTransferredBlobDownload({
         url,
         name,
         headers: gmHeaders,
-        expectedSize: Number(node.size) || 0
+        expectedSize: Number(node.size) || 0,
+        savePromise
       });
-      if (startGmBrowserDownload(url, name, gmHeaders, quiet, {
-        silentMs: LIMITS.gmDownloadSilentMs,
-        onSilent: saveFromTransfer
-      })) return true;
-      saveFromTransfer();
       return true;
     }
 
@@ -2612,15 +3159,40 @@ lzma1/lib/index.js:
       return;
     }
     assignResolvedNames(state.fileNodes);
-    let started = 0;
-    for (const node of resolved) {
-      if (startBrowserDownload(node, { quiet: true })) started += 1;
+    const transferredCount = resolved.filter((node) => node.result && node.result.preferGmDownload).length;
+    let directoryPromise = null;
+    if (transferredCount) {
+      const picker = getPageHostFunction('showDirectoryPicker');
+      if (picker) {
+        try {
+          directoryPromise = picker.fn.call(picker.host, { mode: 'readwrite' });
+        } catch (error) {
+          directoryPromise = Promise.reject(error);
+        }
+      }
     }
-    showToast(
-      '已发起 ' + started + ' 个浏览器下载。' + (started > 1 ? '若浏览器询问是否允许下载多个文件，请选择允许。' : ''),
-      started ? 'ok' : 'err',
-      6000
-    );
+    const startAll = (directoryHandle) => {
+      let started = 0;
+      for (const node of resolved) {
+        if (startBrowserDownload(node, { quiet: true, directoryHandle })) started += 1;
+      }
+      showToast(
+        '已发起 ' + started + ' 个浏览器下载。' + (started > 1 ? '若浏览器询问是否允许下载多个文件，请选择允许。' : ''),
+        started ? 'ok' : 'err',
+        6000
+      );
+    };
+    if (!directoryPromise) {
+      startAll(null);
+      return;
+    }
+    directoryPromise.then((directoryHandle) => startAll(directoryHandle)).catch((error) => {
+      if (error && (error.name === 'AbortError' || error.name === 'NotAllowedError')) {
+        showToast('已取消保存。', 'info', 4000);
+        return;
+      }
+      startAll(null);
+    });
   }
 
   function resolvedEntriesForCopy() {
@@ -6100,6 +6672,7 @@ lzma1/lib/index.js:
     if (!parseShareLink(location.href)) return;
     if (document.getElementById('disk-downloader-root')) return;
     ensurePreviewPolyfills();
+    debugLog('boot', debugManagerInfo());
     ui = createUI();
     state.lastLocation = location.href;
     loadSettingsIntoUI();
