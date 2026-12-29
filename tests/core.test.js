@@ -455,6 +455,35 @@ test('archive names recover GB18030 bytes after UTF-8 replacement characters', (
   assert.equal(core.recoverPreviewEntryName('Crack UZ1', Buffer.from('Crack UZ1')), 'Crack UZ1');
 });
 
+test('Gopeed task keeps the download URL and required headers', () => {
+  assert.equal(core.normalizeGopeedBase('http://127.0.0.1:9999/api/v1/tasks'), 'http://127.0.0.1:9999');
+  assert.equal(core.normalizeGopeedBase('127.0.0.1:9999'), '');
+  const task = core.buildGopeedTask({
+    url: 'https://d.pcs.baidu.com/rest/2.0/pcs/file?method=download&path=%2Fvideo.mp4',
+    name: '视频.mp4',
+    headers: {
+      'User-Agent': 'pan.baidu.com',
+      Referer: 'https://pan.baidu.com/disk/home',
+      Cookie: 'BDUSS=bduss-test',
+      Empty: ''
+    }
+  });
+  assert.equal(task.req.url.includes('/rest/2.0/pcs/file'), true);
+  assert.equal(task.req.extra.method, 'GET');
+  assert.equal(task.req.extra.header['User-Agent'], 'pan.baidu.com');
+  assert.equal(task.req.extra.header.Referer, 'https://pan.baidu.com/disk/home');
+  assert.equal(task.req.extra.header.Cookie, 'BDUSS=bduss-test');
+  assert.equal(task.req.extra.header.Empty, undefined);
+  assert.equal(task.opts.name, '视频.mp4');
+  assert.equal(core.buildGopeedApiUrl('http://127.0.0.1:9999/'), 'http://127.0.0.1:9999/api/v1/tasks');
+  assert.match(core.buildGopeedUri(task), /^gopeed:\/\/\/create\?params=/);
+  assert.equal(
+    core.baiduUrlNeedsClientDownload('https://d.pcs.baidu.com/rest/2.0/pcs/file?method=download&app_id=250528&path=%2Fa'),
+    true
+  );
+  assert.equal(core.baiduUrlNeedsClientDownload('https://d.pcs.baidu.com/file/mock/a'), false);
+});
+
 test('Tampermonkey settings URL matches the browser extension ID and scheme', () => {
   const chromeUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/144.0.0.0 Safari/537.36';
   const edgeUa = chromeUa + ' Edg/144.0.0.0';

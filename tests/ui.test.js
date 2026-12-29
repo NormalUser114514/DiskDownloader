@@ -541,31 +541,40 @@ test('Quark flow: scan, resolve and copy cURL', async (t) => {
   assert.deepEqual(jsdomErrors, []);
 });
 
-test('Gopeed controls are removed and legacy Gopeed settings are cleared', async (t) => {
+test('Gopeed API push sends the resolved URL with download headers', async (t) => {
   const { dom, window, jsdomErrors } = createDom(
     'https://pan.quark.cn/s/quarkdemo?pwd=9999',
     quarkStub({ legacyGopeedSettings: true })
   );
   t.after(() => dom.window.close());
   const root = shadow(window);
-  assert.deepEqual(Array.from(window.__deleted).sort(), ['gopeedBase', 'gopeedEnabled', 'gopeedToken']);
-  for (const key of ['gopeedEnabled', 'gopeedBase', 'gopeedToken']) {
-    assert.equal(Object.prototype.hasOwnProperty.call(window.__settings, key), false);
-  }
-  assert.equal(root.querySelector('[data-setting="gopeedEnabled"]'), null);
-  assert.equal(root.querySelector('[data-setting="gopeedBase"]'), null);
-  assert.equal(root.querySelector('[data-setting="gopeedToken"]'), null);
-  assert.equal(root.querySelector('[data-role="send-all"]'), null);
-  assert.equal(root.textContent.includes('Gopeed'), false);
-  assert.match(root.querySelector('[data-role="settings"] summary').textContent, /复制命令格式/);
+  assert.equal(window.__settings.gopeedEnabled, true);
+  assert.ok(root.querySelector('[data-setting="gopeedEnabled"]'));
+  assert.ok(root.querySelector('[data-setting="gopeedBase"]'));
+  assert.ok(root.querySelector('[data-role="send-all"]'));
+  assert.match(root.querySelector('[data-role="settings"] summary').textContent, /Gopeed API/);
 
   root.querySelector('.dd-fab').click();
   await waitFor(() => root.querySelectorAll('.dd-row').length === 4, 'Quark file rows');
   root.querySelector('[data-role="select-all"]').click();
   root.querySelector('[data-role="resolve"]').click();
   await waitFor(() => root.querySelectorAll('.dd-badge.ok').length === 3, 'Quark resolution');
-  assert.equal(root.querySelector('[data-action="gopeed"]'), null);
-  assert.ok(root.querySelector('[data-action="browser-download"]'), 'browser download remains available');
+  const row = findRow(window, (item) => item.querySelector('.dd-name')?.textContent === 'README.txt');
+  assert.ok(row.querySelector('[data-action="gopeed"]'), 'resolved row should have a Gopeed button');
+  row.querySelector('[data-action="gopeed"]').click();
+  await waitFor(
+    () => window.__gmCalls.some((call) => String(call.url).includes('127.0.0.1:9999/api/v1/tasks')),
+    'Gopeed task push'
+  );
+  const push = window.__gmCalls.find((call) => String(call.url).includes('127.0.0.1:9999/api/v1/tasks'));
+  assert.equal(push.method, 'POST');
+  assert.equal(push.headers['X-Api-Token'], 'test-token');
+  const task = JSON.parse(push.data);
+  assert.equal(task.req.url, 'https://dl.quark.cn/mock/fileRoot?sign=quark-test');
+  assert.equal(task.req.extra.header.Cookie.includes('__puus=puus-test'), true);
+  assert.ok(task.req.extra.header['User-Agent']);
+  assert.equal(task.opts.name, 'README.txt');
+  await waitFor(() => /已发送到 Gopeed：README\.txt/.test(text(window, '[data-role="toast"]')), 'Gopeed success toast');
   assert.deepEqual(jsdomErrors, []);
 });
 
@@ -753,10 +762,10 @@ test('Baidu flow: a size-limited file falls back to temporary transfer and a per
   window.URL.revokeObjectURL = () => {};
   const transferredRow = findRow(window, (row) => row.querySelector('.dd-name')?.textContent === '视频.mp4');
   transferredRow.querySelector('[data-action="browser-download"]').click();
-  assert.equal(window.__gmDownloads.length, 0, 'transferred files should skip the silent GM_download path');
+  assert.equal(window.__gmDownloads.length, 0, 'transferred files should not open the bare PCS URL through GM_download');
   await waitFor(
     () => window.__gmCalls.filter((call) => String(call.url).includes('/rest/2.0/pcs/file')).length >= 1,
-    'stream download for the transferred file'
+    'header-aware stream download for the transferred file'
   );
   const pcsCalls = window.__gmCalls.filter((call) => String(call.url).includes('/rest/2.0/pcs/file'));
   const downloadUrl = new URL(pcsCalls[0].url);
@@ -770,6 +779,14 @@ test('Baidu flow: a size-limited file falls back to temporary transfer and a per
   assert.equal(pcsCalls[0].headers.Range, undefined);
   await waitFor(() => window.__anchorClicks === 1, 'browser save after streamed transfer download');
   assert.match(text(window, '[data-role="toast"]'), /已交给浏览器下载：视频\.mp4/);
+
+  transferredRow.querySelector('[data-action="url"]').click();
+  await waitFor(() => /d\.pcs\.baidu\.com\/rest\/2\.0\/pcs\/file/.test(window.__clipboard), 'copied PCS URL');
+  await waitFor(
+    () => window.__gmCalls.filter((call) => String(call.url).includes('/rest/2.0/pcs/file')).length >= 2,
+    'URL action starts the same header-aware download'
+  );
+  assert.match(window.__clipboard, /d\.pcs\.baidu\.com\/rest\/2\.0\/pcs\/file/);
 
   const curlRow = findRow(window, (row) => row.querySelector('.dd-name')?.textContent === '视频.mp4');
   curlRow.querySelector('[data-action="curl"]').click();
@@ -823,7 +840,7 @@ test('Baidu flow: a transferred file is streamed and saved by the browser', asyn
 
   const row = findRow(window, (item) => item.querySelector('.dd-name')?.textContent === '视频.mp4');
   row.querySelector('[data-action="browser-download"]').click();
-  assert.equal(window.__gmDownloads.length, 0, 'transferred files should not wait on a silent GM_download');
+  assert.equal(window.__gmDownloads.length, 0, 'transferred files should not wait on GM_download');
   assert.equal(anchors.length, 0, 'the file must not be saved before the stream finishes');
 
   await waitFor(() => window.__blobRequests.length === 1, 'stream download for the transferred file');

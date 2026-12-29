@@ -2,7 +2,7 @@
 // @name         网盘下载助手（DiskDownloader）
 // @namespace    disk-downloader
 // @version      1.3.4
-// @description  在百度网盘 / 夸克网盘分享页解析文件，在线预览压缩包及其中的常见文档，并支持浏览器直接下载、cURL、aria2
+// @description  在百度网盘 / 夸克网盘分享页解析文件，在线预览压缩包及其中的常见文档，并支持浏览器直接下载、Gopeed、cURL、aria2
 // @author       DiskDownloader
 // @match        https://pan.baidu.com/s/*
 // @match        https://yun.baidu.com/s/*
@@ -33,6 +33,8 @@
 // @connect      *.quark.cn
 // @connect      cjjd19.com
 // @connect      *.cjjd19.com
+// @connect      127.0.0.1
+// @connect      localhost
 // ==/UserScript==
 
 (function () {
@@ -44,6 +46,7 @@
 
   const APP_NAME = '网盘下载助手';
   const APP_VERSION = '1.3.4';
+  const GOPEED_DEFAULT_BASE = 'http://127.0.0.1:9999';
   const DEBUG_DOWNLOAD = true;
 
   function debugLog(event, detail) {
@@ -933,6 +936,51 @@
     return Boolean(header);
   }
 
+  function normalizeGopeedBase(base) {
+    let value = String(base || '').trim().replace(/\/+$/, '');
+    value = value.replace(/\/api\/v1(?:\/tasks)?$/i, '');
+    if (!/^https?:\/\//i.test(value)) return '';
+    return value;
+  }
+
+  function buildGopeedTask({ url, name, headers = {} }) {
+    const safeHeaders = {};
+    for (const [key, value] of Object.entries(headers || {})) {
+      const cleaned = sanitizeHeaderValue(value);
+      if (cleaned) safeHeaders[key] = cleaned;
+    }
+    const task = {
+      req: {
+        url: String(url),
+        extra: {
+          method: 'GET',
+          header: safeHeaders
+        }
+      }
+    };
+    if (name) task.opts = { name: sanitizeFileName(name) };
+    return task;
+  }
+
+  function buildGopeedUri(task) {
+    return 'gopeed:///create?params=' + encodeURIComponent(base64EncodeUtf8(JSON.stringify(task)));
+  }
+
+  function buildGopeedApiUrl(base) {
+    const normalized = normalizeGopeedBase(base);
+    if (!normalized) throw new AppError('Gopeed API 地址无效，请填写形如 http://127.0.0.1:9999 的地址。');
+    return normalized + '/api/v1/tasks';
+  }
+
+  function baiduUrlNeedsClientDownload(url) {
+    try {
+      const parsed = new URL(String(url || ''));
+      return parsed.hostname === 'd.pcs.baidu.com' && parsed.pathname === '/rest/2.0/pcs/file';
+    } catch {
+      return false;
+    }
+  }
+
   function buildDownloadHeaders(platform, { cookie = '', referer = '', userAgent = '' } = {}) {
     const headers = {};
     const ua = sanitizeHeaderValue(userAgent);
@@ -1311,6 +1359,11 @@
     ensureBaiduSessionCookie,
     hasRequiredSessionCookie,
     buildDownloadHeaders,
+    normalizeGopeedBase,
+    buildGopeedTask,
+    buildGopeedUri,
+    buildGopeedApiUrl,
+    baiduUrlNeedsClientDownload,
     base64EncodeUtf8,
     buildBaiduLogId,
     buildCurlCommand,
@@ -2361,6 +2414,148 @@ lzma1/lib/index.js:
     return false;
   }
 
+  function openGopeedUri(uri) {
+    try {
+      const anchor = document.createElement('a');
+      anchor.href = uri;
+      anchor.style.display = 'none';
+      anchor.rel = 'noopener';
+      document.body.appendChild(anchor);
+      anchor.click();
+      setTimeout(() => anchor.remove(), 1000);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function taskPayloadForNode(node) {
+    const entry = {
+      url: node.result.url,
+      downloadName: node.downloadName || sanitizeFileName(node.name),
+      headers: node.result.headers || {}
+    };
+    return {
+      entry,
+      task: buildGopeedTask({
+        url: entry.url,
+        name: entry.downloadName,
+        headers: entry.headers
+      })
+    };
+  }
+
+  async function pushTaskToGopeedApi(task) {
+    const url = buildGopeedApiUrl(state.settings.gopeedBase);
+    const headers = { 'Content-Type': 'application/json' };
+    if (state.settings.gopeedToken) headers['X-Api-Token'] = state.settings.gopeedToken;
+    let response;
+    try {
+      response = await gmRequest(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(task),
+        timeout: 15000
+      });
+    } catch (error) {
+      throw new AppError(
+        (error && error.message ? error.message : '无法连接 Gopeed。') +
+          ' 请确认 Gopeed 已启动，并在 设置 → 高级 中启用 TCP 协议、填写正确的地址和 Token。',
+        { cause: error }
+      );
+    }
+    let result;
+    try {
+      result = parseJsonText(response.text);
+    } catch (error) {
+      throw new AppError('Gopeed 返回了无法解析的内容（HTTP ' + response.status + '）。', { cause: error });
+    }
+    if (Number(result.code) !== 0) {
+      throw new AppError('Gopeed 拒绝创建任务：' + (result.msg || '未知错误'));
+    }
+    return result;
+  }
+
+  async function sendNodeToGopeed(node) {
+    assignResolvedNames(state.fileNodes);
+    const { task, entry } = taskPayloadForNode(node);
+    if (state.settings.gopeedEnabled && normalizeGopeedBase(state.settings.gopeedBase)) {
+      try {
+        await pushTaskToGopeedApi(task);
+        showToast('已发送到 Gopeed：' + entry.downloadName, 'ok');
+        return;
+      } catch (error) {
+        showToast('Gopeed API 推送失败：' + error.message, 'err', 6500);
+        return;
+      }
+    }
+    const uri = buildGopeedUri(task);
+    const opened = openGopeedUri(uri);
+    showToast(
+      opened
+        ? '已调用 Gopeed 协议；如果系统没有弹出 Gopeed，请到“下载器设置”启用 API 推送后重试。'
+        : '无法唤起 Gopeed，请到“下载器设置”启用 API 推送后重试。',
+      opened ? 'info' : 'err'
+    );
+  }
+
+  async function sendAllResolvedToGopeed() {
+    const resolved = state.fileNodes.filter((node) => node.result && node.result.url);
+    if (!resolved.length) {
+      showToast('还没有可发送的已解析文件。', 'info');
+      return;
+    }
+    if (!state.settings.gopeedEnabled || !normalizeGopeedBase(state.settings.gopeedBase)) {
+      showToast('批量发送需要在“下载器设置”中启用 Gopeed API，并填写有效的 Gopeed 地址。', 'info', 5000);
+      return;
+    }
+    if (state.pushing) {
+      showToast('正在发送任务，请稍候。', 'info');
+      return;
+    }
+    assignResolvedNames(state.fileNodes);
+    state.pushing = true;
+    updateFooter();
+    let success = 0;
+    let failed = 0;
+    let lastError = '';
+    for (const node of resolved) {
+      if (!state.pushing) break;
+      const { task, entry } = taskPayloadForNode(node);
+      try {
+        await pushTaskToGopeedApi(task);
+        success += 1;
+        setStatus('正在发送到 Gopeed：' + success + ' / ' + resolved.length);
+      } catch (error) {
+        failed += 1;
+        lastError = error.message;
+        setStatus('Gopeed 发送失败：' + (entry.downloadName || node.name) + ' — ' + error.message);
+        break;
+      }
+    }
+    state.pushing = false;
+    updateFooter();
+    if (failed) {
+      const skipped = Math.max(0, resolved.length - success - failed);
+      const suffix = skipped ? ' 另有 ' + skipped + ' 个尚未发送。' : '';
+      showToast(
+        'Gopeed 批量发送中止：成功 ' + success + ' 个，失败 ' + failed + ' 个。' + suffix + (lastError ? ' ' + lastError : ''),
+        'err',
+        8000
+      );
+    } else {
+      showToast('已发送 ' + success + ' 个任务到 Gopeed。', 'ok');
+    }
+    setStatus('');
+  }
+
+  function urlCopyHint(url) {
+    if (baiduUrlNeedsClientDownload(url)) {
+      return '已复制直链，并已开始下载。这个地址不能直接粘贴到浏览器地址栏，百度会返回 31326。';
+    }
+    return '已复制直链。若下载器返回 401/403，请改用浏览器下载或 cURL（它们会带上请求头）。';
+  }
+
   function browserDownloadErrorText(error) {
     const code = error && error.error ? String(error.error) : '';
     if (code === 'not_enabled') return '脚本管理器的下载功能未开启';
@@ -3052,11 +3247,13 @@ lzma1/lib/index.js:
             error: error && error.error ? String(error.error) : '',
             details: error && error.details ? String(error.details) : ''
           });
-          showGmDownloadError(error);
+          if (typeof hooks.onFail === 'function') hooks.onFail(error);
+          else showGmDownloadError(error);
         },
         ontimeout: () => {
           observe('timeout', { name });
-          showToast('浏览器下载超时。', 'err', 6000);
+          if (typeof hooks.onFail === 'function') hooks.onFail({ error: 'timeout' });
+          else showToast('浏览器下载超时。', 'err', 6000);
         },
         onprogress: (progress) => observe('progress', {
           name,
@@ -3123,23 +3320,8 @@ lzma1/lib/index.js:
       showToast('调试信息已输出到浏览器控制台，过滤 DiskDownloader。', 'info', 4000);
     }
 
-    if (node.result.preferGmDownload) {
-      const gmHeaders = { ...headers };
-      delete gmHeaders.Cookie;
-      let savePromise = null;
-      try {
-        savePromise = beginTransferredSaveTarget(name, options.directoryHandle || null);
-      } catch (error) {
-        savePromise = Promise.reject(error);
-      }
-      enqueueTransferredBlobDownload({
-        url,
-        name,
-        headers: gmHeaders,
-        expectedSize: Number(node.size) || 0,
-        savePromise
-      });
-      return true;
+    if (node.result.preferGmDownload || baiduUrlNeedsClientDownload(url)) {
+      return startTransferredBrowserDownload(node, url, name, headers, quiet, options);
     }
 
     // 先走页面里的真实下载，浏览器绑定的下载器才能拦截并弹出窗口。
@@ -3152,6 +3334,39 @@ lzma1/lib/index.js:
     return startGmBrowserDownload(url, name, headers, quiet);
   }
 
+  function startTransferredStreamSave(node, url, name, headers, options = {}) {
+    const gmHeaders = { ...headers };
+    delete gmHeaders.Cookie;
+    let savePromise = null;
+    try {
+      savePromise = beginTransferredSaveTarget(name, options.directoryHandle || null);
+    } catch (error) {
+      savePromise = Promise.reject(error);
+    }
+    enqueueTransferredBlobDownload({
+      url,
+      name,
+      headers: gmHeaders,
+      expectedSize: Number(node.size) || 0,
+      savePromise
+    });
+  }
+
+  function startTransferredBrowserDownload(node, url, name, headers, quiet, options = {}) {
+    const gmHeaders = { ...headers };
+    delete gmHeaders.Cookie;
+    if (!gmHeaders['User-Agent']) gmHeaders['User-Agent'] = 'pan.baidu.com';
+    if (!gmHeaders.Referer) gmHeaders.Referer = 'https://pan.baidu.com/disk/home';
+    // 浏览器直接打开 PCS 地址不会带 pan.baidu.com，百度会返回 31326。
+    // GM_download 对这条地址也经常没有回调，或把错误 JSON 存成文件。
+    // 这里立刻用脚本请求带上 UA / Referer 拉取，再交给浏览器保存。
+    if (!quiet) {
+      showToast('正在下载：' + name + '。这个地址不能直接粘贴到浏览器地址栏。', 'info', 5000);
+    }
+    startTransferredStreamSave(node, url, name, gmHeaders, options);
+    return true;
+  }
+
   function downloadAllResolvedInBrowser() {
     const resolved = state.fileNodes.filter((node) => node.result && node.result.url);
     if (!resolved.length) {
@@ -3159,7 +3374,15 @@ lzma1/lib/index.js:
       return;
     }
     assignResolvedNames(state.fileNodes);
-    const transferredCount = resolved.filter((node) => node.result && node.result.preferGmDownload).length;
+    const transferredCount = resolved.filter((node) => {
+      if (!node.result) return false;
+      if (node.result.preferGmDownload) return true;
+      try {
+        return baiduUrlNeedsClientDownload(normalizeHttpUrl(node.result.url));
+      } catch {
+        return false;
+      }
+    }).length;
     let directoryPromise = null;
     if (transferredCount) {
       const picker = getPageHostFunction('showDirectoryPicker');
@@ -3419,6 +3642,11 @@ lzma1/lib/index.js:
     .dd-settings > summary > svg { width: 16px; height: 16px; flex: 0 0 auto; }
     .dd-settings[open] > summary::before { content: "▾"; }
     .dd-settings-body { display: grid; gap: 9px; padding: 0 11px 11px; }
+    .dd-switch { display: flex; align-items: flex-start; gap: 9px; cursor: pointer; }
+    .dd-switch input { margin-top: 2px; accent-color: var(--accent); }
+    .dd-switch span { display: flex; flex-direction: column; gap: 1px; font-size: 12px; }
+    .dd-switch small { color: var(--muted); font-size: 11px; line-height: 1.45; }
+    .dd-grid-2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
     .dd-field { display: grid; gap: 4px; color: var(--muted); font-size: 11.5px; }
     .dd-field input, .dd-field select {
       width: 100%; min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px;
@@ -3647,6 +3875,7 @@ lzma1/lib/index.js:
       .dd-actions { justify-content: flex-start; }
       .dd-share-head { flex-direction: column; gap: 3px; }
       .dd-share-stats { text-align: left; white-space: normal; }
+      .dd-grid-2 { grid-template-columns: minmax(0, 1fr); }
       .dd-preview { padding: 0; }
       .dd-preview-dialog { width: 100%; height: 100%; max-height: none; border-radius: 0; border: 0; }
       .dd-preview-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(150px, 36%) minmax(0, 1fr); }
@@ -3663,6 +3892,9 @@ lzma1/lib/index.js:
   `;
 
   const SETTING_DEFAULTS = {
+    gopeedEnabled: false,
+    gopeedBase: GOPEED_DEFAULT_BASE,
+    gopeedToken: '',
     commandShell: 'auto'
   };
 
@@ -3687,23 +3919,22 @@ lzma1/lib/index.js:
   }
 
   function loadSettings() {
-    // 旧版 Gopeed 设置已不再使用；下次加载时清掉本地保存的地址和 Token。
-    if (typeof GM_deleteValue === 'function') {
-      for (const key of ['gopeedEnabled', 'gopeedBase', 'gopeedToken']) {
-        try {
-          GM_deleteValue(key);
-        } catch {
-          // ignore
-        }
-      }
-    }
+    const enabled = gmValueGet('gopeedEnabled', SETTING_DEFAULTS.gopeedEnabled);
+    const base = gmValueGet('gopeedBase', SETTING_DEFAULTS.gopeedBase);
+    const token = gmValueGet('gopeedToken', SETTING_DEFAULTS.gopeedToken);
     const shell = gmValueGet('commandShell', SETTING_DEFAULTS.commandShell);
     return {
+      gopeedEnabled: enabled === true || enabled === 'true',
+      gopeedBase: typeof base === 'string' && base.trim() ? base.trim() : SETTING_DEFAULTS.gopeedBase,
+      gopeedToken: typeof token === 'string' ? token.trim() : '',
       commandShell: ['auto', 'powershell', 'posix'].includes(shell) ? shell : 'auto'
     };
   }
 
   function saveSettings() {
+    gmValueSet('gopeedEnabled', state.settings.gopeedEnabled);
+    gmValueSet('gopeedBase', state.settings.gopeedBase);
+    gmValueSet('gopeedToken', state.settings.gopeedToken);
     gmValueSet('commandShell', state.settings.commandShell);
   }
 
@@ -3730,6 +3961,7 @@ lzma1/lib/index.js:
     loginWarning: false,
     loginKnown: false,
     resolving: false,
+    pushing: false,
     cancelResolve: false,
     resolveRunId: 0,
     resolvedAt: 0,
@@ -3820,8 +4052,23 @@ lzma1/lib/index.js:
             <span data-role="progress-label"></span>
           </div>
           <details class="dd-settings" data-role="settings">
-            <summary>${ICONS.settings}复制命令格式（cURL / aria2c）</summary>
+            <summary>${ICONS.settings}下载器设置（Gopeed API / 命令格式）</summary>
             <div class="dd-settings-body">
+              <label class="dd-switch">
+                <input type="checkbox" data-setting="gopeedEnabled">
+                <span>
+                  <strong>启用 Gopeed API 直接推送</strong>
+                  <small>推荐。需在 Gopeed 中启用 TCP 协议；批量发送只支持这种方式。任务会带上 UA、Referer 和 Cookie。</small>
+                </span>
+              </label>
+              <div class="dd-grid-2" data-role="gopeed-fields">
+                <label class="dd-field">Gopeed 地址
+                  <input type="url" data-setting="gopeedBase" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:9999">
+                </label>
+                <label class="dd-field">API Token（可留空）
+                  <input type="password" data-setting="gopeedToken" spellcheck="false" autocomplete="off" placeholder="可选">
+                </label>
+              </div>
               <label class="dd-field dd-field-inline">命令格式
                 <select data-setting="commandShell">
                   <option value="auto">自动</option>
@@ -3829,8 +4076,9 @@ lzma1/lib/index.js:
                   <option value="posix">Bash / zsh</option>
                 </select>
               </label>
-              <p class="dd-hint" data-role="cookie-hint">复制的 cURL / aria2c 命令会自动携带 UA、Referer 与 Cookie；不要只把裸直链粘贴到下载器。</p>
-              <p class="dd-hint">这里只影响复制的命令格式，浏览器下载不需要设置。</p>
+              <p class="dd-hint" data-role="cookie-hint">下载任务会自动携带 UA、Referer 与 Cookie；不要只把裸直链粘贴到浏览器地址栏或下载器。</p>
+              <p class="dd-hint">Gopeed API 默认只允许连接本机（127.0.0.1 / localhost）；任务中会携带 Cookie，请只填写你信任的下载器地址。</p>
+              <p class="dd-hint">Gopeed 协议（gopeed://）每次只能创建一个任务；不开启 API 时，可点击每个文件右侧的 Gopeed 按钮。</p>
             </div>
           </details>
           <div class="dd-tree" data-role="tree"></div>
@@ -3843,6 +4091,7 @@ lzma1/lib/index.js:
           </div>
           <div class="dd-foot-actions">
             <button type="button" class="dd-btn dd-primary" data-role="browser-download-all" title="用浏览器逐个下载全部已解析文件；如浏览器询问是否允许下载多个文件，请选择允许">全部浏览器下载</button>
+            <button type="button" class="dd-btn dd-primary" data-role="send-all">发送全部到 Gopeed</button>
             <button type="button" class="dd-btn" data-role="copy-all-curl">全部 cURL</button>
             <button type="button" class="dd-btn" data-role="copy-all-aria2">全部 aria2c</button>
             <button type="button" class="dd-btn" data-role="copy-all-url">全部 URL</button>
@@ -3919,6 +4168,8 @@ lzma1/lib/index.js:
         resolvedTime: query('[data-role="resolved-time"]'),
         status: query('[data-role="status"]'),
         browserDownloadAll: query('[data-role="browser-download-all"]'),
+        sendAll: query('[data-role="send-all"]'),
+        gopeedFields: query('[data-role="gopeed-fields"]'),
         copyAllCurl: query('[data-role="copy-all-curl"]'),
         copyAllAria2: query('[data-role="copy-all-aria2"]'),
         copyAllUrl: query('[data-role="copy-all-url"]'),
@@ -3961,6 +4212,11 @@ lzma1/lib/index.js:
     refs.tree.addEventListener('click', handleTreeClick);
     refs.tree.addEventListener('change', handleTreeChange);
     refs.browserDownloadAll.addEventListener('click', () => downloadAllResolvedInBrowser());
+    refs.sendAll.addEventListener('click', () => {
+      sendAllResolvedToGopeed().catch((error) => {
+        showToast(error && error.message ? error.message : '发送到 Gopeed 失败。', 'err', 6000);
+      });
+    });
     refs.copyAllCurl.addEventListener('click', copyAllCurl);
     refs.copyAllAria2.addEventListener('click', copyAllAria2);
     refs.copyAllUrl.addEventListener('click', copyAllUrl);
@@ -4159,7 +4415,7 @@ lzma1/lib/index.js:
 
   function refreshCredentialHint() {
     if (!ui) return;
-    let text = '复制的 cURL / aria2c 命令会自动携带 UA、Referer 与 Cookie；不要只把裸直链粘贴到下载器。';
+    let text = '下载任务会自动携带 UA、Referer 与 Cookie；不要只把裸直链粘贴到浏览器地址栏或下载器。';
     if (state.cookieSource === 'gm') text += ' 凭据来源：GM_cookie（含浏览器 Cookie）。';
     else if (state.cookieSource === 'document') text += ' 凭据来源：页面可见 Cookie。';
     else if (state.cookieSource === 'none') text += ' 未能读取任何 Cookie。';
@@ -4168,11 +4424,26 @@ lzma1/lib/index.js:
     ui.refs.cookieHint.classList.toggle('dd-warn-text', Boolean(state.credentialWarning));
   }
 
+  function updateGopeedFieldsDisabled() {
+    if (!ui || !ui.refs.gopeedFields) return;
+    const disabled = !state.settings.gopeedEnabled;
+    ui.refs.gopeedFields.querySelectorAll('input').forEach((input) => {
+      input.disabled = disabled;
+    });
+  }
+
   function loadSettingsIntoUI() {
     if (!ui) return;
     const find = (name) => ui.refs.settings.querySelector('[data-setting="' + name + '"]');
+    const enabled = find('gopeedEnabled');
+    const base = find('gopeedBase');
+    const token = find('gopeedToken');
     const shell = find('commandShell');
+    if (enabled) enabled.checked = Boolean(state.settings.gopeedEnabled);
+    if (base) base.value = state.settings.gopeedBase || '';
+    if (token) token.value = state.settings.gopeedToken || '';
     if (shell) shell.value = state.settings.commandShell || 'auto';
+    updateGopeedFieldsDisabled();
     refreshCredentialHint();
   }
 
@@ -4180,8 +4451,13 @@ lzma1/lib/index.js:
     const field = event.target.closest('[data-setting]');
     if (!field) return;
     const key = field.dataset.setting;
-    if (key === 'commandShell') {
+    if (key === 'gopeedEnabled') {
+      state.settings.gopeedEnabled = Boolean(field.checked);
+      updateGopeedFieldsDisabled();
+    } else if (key === 'commandShell') {
       state.settings.commandShell = ['auto', 'powershell', 'posix'].includes(field.value) ? field.value : 'auto';
+    } else if (key === 'gopeedBase' || key === 'gopeedToken') {
+      state.settings[key] = String(field.value || '').trim();
     }
     saveSettings();
     updateFooter();
@@ -4250,9 +4526,10 @@ lzma1/lib/index.js:
     if (node.status === 'resolved' && node.result && node.result.url) {
       definitions.push(
         ['浏览器下载', 'browser-download', 'dd-mini dd-mini-primary', '用浏览器直接下载已解析的直链（自动开始）'],
+        ['Gopeed', 'gopeed', 'dd-mini', '把带 UA / Referer / Cookie 的下载任务发送到 Gopeed'],
         ['cURL', 'curl', 'dd-mini', '复制带 UA / Referer / Cookie 的 cURL 命令'],
         ['aria2', 'aria2', 'dd-mini', '复制带请求头的 aria2c 命令'],
-        ['URL', 'url', 'dd-mini', '只复制直链。下载器通常还需要 UA / Referer / Cookie；建议优先使用浏览器下载或 cURL']
+        ['URL', 'url', 'dd-mini', '复制直链。百度大文件地址不能粘贴到浏览器地址栏，点击后会改用带请求头的下载']
       );
     }
     return definitions.map(([label, action, className, title]) => {
@@ -4426,6 +4703,14 @@ lzma1/lib/index.js:
     ui.refs.footer.hidden = false;
     ui.refs.resolvedCount.textContent = '已解析 ' + resolved.length + ' 个文件';
     ui.refs.resolvedTime.textContent = state.resolvedAt ? '最近解析 ' + formatClock(state.resolvedAt) : '';
+    ui.refs.browserDownloadAll.disabled = state.pushing;
+    ui.refs.sendAll.disabled = state.pushing;
+    ui.refs.sendAll.title = state.settings.gopeedEnabled
+      ? '通过 Gopeed API 批量创建下载任务'
+      : '需要先在“下载器设置”中启用 Gopeed API';
+    ui.refs.copyAllCurl.disabled = state.pushing;
+    ui.refs.copyAllAria2.disabled = state.pushing;
+    ui.refs.copyAllUrl.disabled = state.pushing;
   }
 
   function resolvedEntry(node) {
@@ -4473,6 +4758,13 @@ lzma1/lib/index.js:
       startBrowserDownload(node);
       return;
     }
+    if (action === 'gopeed') {
+      if (!node.result) return;
+      sendNodeToGopeed(node).catch((error) => {
+        showToast(error && error.message ? error.message : '发送到 Gopeed 失败。', 'err', 6000);
+      });
+      return;
+    }
     if (!node.result) return;
     if (action === 'curl') {
       const entry = entryFromNode(node);
@@ -4481,10 +4773,12 @@ lzma1/lib/index.js:
       const entry = entryFromNode(node);
       copyResolvedText(buildAria2Command(entry, effectiveShell()), '已复制 aria2c 命令');
     } else if (action === 'url') {
-      copyResolvedText(
-        node.result.url,
-        '已复制直链。若下载器返回 401/403，请改用浏览器下载或 cURL（它们会带上请求头）。'
-      );
+      const needsClient = Boolean(node.result.preferGmDownload) || baiduUrlNeedsClientDownload(node.result.url);
+      if (needsClient) {
+        assignResolvedNames(state.fileNodes);
+        startBrowserDownload(node, { quiet: true });
+      }
+      copyResolvedText(node.result.url, urlCopyHint(node.result.url));
     }
   }
 
@@ -4743,9 +5037,12 @@ lzma1/lib/index.js:
       showToast('还没有已解析的文件。', 'info');
       return;
     }
+    const needsClient = entries.some((entry) => baiduUrlNeedsClientDownload(entry.url));
     await copyResolvedText(
       entries.map((entry) => entry.url).join('\n'),
-      '已复制全部直链。若下载器返回 401/403，请改用浏览器下载或 cURL（会带上请求头）。'
+      needsClient
+        ? '已复制全部直链。其中百度大文件地址不能直接粘贴到浏览器地址栏，请对单个文件点 URL、浏览器下载或 Gopeed。'
+        : '已复制全部直链。若下载器返回 401/403，请改用浏览器下载或 cURL（会带上请求头）。'
     );
   }
 
